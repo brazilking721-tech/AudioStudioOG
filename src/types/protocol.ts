@@ -109,6 +109,9 @@ export interface HostSessionSnapshot {
   pairingToken: string;
   expiresAt: number;
   pairingUrl: string;
+  baseUrl?: string;
+  lanUrls?: string[];
+  isPrivatePreview?: boolean;
 }
 
 export interface IceServerConfig {
@@ -118,8 +121,8 @@ export interface IceServerConfig {
 
 // WebSocket signaling message contracts
 export type ClientToServerMessage =
-  | { type: 'host:create'; hostName?: string }
-  | { type: 'host:regenerate'; sessionId: string; hostToken: string }
+  | { type: 'host:create'; hostName?: string; clientOrigin?: string }
+  | { type: 'host:regenerate'; sessionId: string; hostToken: string; clientOrigin?: string }
   | { type: 'host:approve'; sessionId: string; hostToken: string; receiverId: string }
   | { type: 'host:decline'; sessionId: string; hostToken: string; receiverId: string }
   | { type: 'host:kick'; sessionId: string; hostToken: string; receiverId: string }

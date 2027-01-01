@@ -452,6 +452,7 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
         JSON.stringify({
           type: 'host:create',
           hostName: `${caps.osName} Studio`,
+          clientOrigin: window.location.origin,
         }),
       );
       ws.send(JSON.stringify({ type: 'sync:ping', clientSentAt: Date.now() }));
@@ -692,6 +693,7 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
           type: 'host:regenerate',
           sessionId: sessionRef.current.sessionId,
           hostToken: hostTokenRef.current,
+          clientOrigin: window.location.origin,
         }),
       );
     }

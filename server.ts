@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
@@ -95,19 +96,57 @@ function generatePairingToken(): string {
   return crypto.randomBytes(18).toString('base64url');
 }
 
-function resolveRequestBaseUrl(req: http.IncomingMessage): string {
-  const envUrl = process.env.APP_URL?.trim();
-  if (envUrl && envUrl !== 'MY_APP_URL') {
-    try {
-      const parsed = new URL(envUrl);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        return parsed.origin;
+function isLoopbackHost(originOrHost: string): boolean {
+  try {
+    const h = originOrHost.includes('://') ? new URL(originOrHost).hostname : originOrHost.split(':')[0];
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+function isPrivateLanIpv4(addr: string): boolean {
+  if (addr.startsWith('192.168.') || addr.startsWith('10.')) return true;
+  if (addr.startsWith('172.')) {
+    const second = Number(addr.split('.')[1]);
+    return second >= 16 && second <= 31;
+  }
+  return false;
+}
+
+function getLanUrls(): string[] {
+  const urls: string[] = [];
+  const nets = os.networkInterfaces();
+  for (const entries of Object.values(nets)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.family === 'IPv4' && !info.internal && isPrivateLanIpv4(info.address)) {
+        urls.push(`http://${info.address}:${PORT}`);
       }
-    } catch {
-      // Fall through to request headers
     }
   }
+  return Array.from(new Set(urls));
+}
 
+function sanitizeClientOrigin(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function resolveRequestBaseUrl(req: http.IncomingMessage, clientOrigin?: unknown): string {
+  // 1. Prefer the exact origin open in the host browser (so shared/published URLs work cleanly)
+  const validClientOrigin = sanitizeClientOrigin(clientOrigin);
+  if (validClientOrigin && !isLoopbackHost(validClientOrigin)) {
+    return validClientOrigin;
+  }
+
+  // 2. Otherwise inspect forwarded / request host headers
   const forwardedProto = req.headers['x-forwarded-proto'];
   const proto =
     typeof forwardedProto === 'string'
@@ -116,7 +155,34 @@ function resolveRequestBaseUrl(req: http.IncomingMessage): string {
   const hostHeader = req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`;
   const host = typeof hostHeader === 'string' ? hostHeader.split(',')[0].trim() : `localhost:${PORT}`;
   const safeProto = proto === 'https' || proto === 'http' ? proto : 'http';
-  return `${safeProto}://${host}`;
+  const headerOrigin = `${safeProto}://${host}`;
+  if (!isLoopbackHost(headerOrigin)) {
+    return headerOrigin;
+  }
+
+  // 3. When running locally on localhost, use the laptop's real Wi-Fi LAN IP so phones can scan the QR
+  const lanUrls = getLanUrls();
+  if (lanUrls.length > 0) {
+    return lanUrls[0];
+  }
+
+  // 4. Last fallback: APP_URL if configured
+  const envUrl = process.env.APP_URL?.trim();
+  if (envUrl && envUrl !== 'MY_APP_URL') {
+    const validEnv = sanitizeClientOrigin(envUrl);
+    if (validEnv) return validEnv;
+  }
+
+  return validClientOrigin || headerOrigin;
+}
+
+function isPrivateDevPreviewUrl(urlStr: string): boolean {
+  try {
+    const hostname = new URL(urlStr).hostname;
+    return hostname.startsWith('ais-dev-');
+  } catch {
+    return false;
+  }
 }
 
 function buildPairingUrl(baseUrl: string, code: string, token: string): string {
@@ -128,12 +194,16 @@ function buildPairingUrl(baseUrl: string, code: string, token: string): string {
 }
 
 function toSnapshot(session: HostSession): HostSessionSnapshot {
+  const lanUrls = isLoopbackHost(session.baseUrl) || session.baseUrl.startsWith('http://') ? getLanUrls() : [];
   return {
     sessionId: session.sessionId,
     pairingCode: session.pairingCode,
     pairingToken: session.pairingToken,
     expiresAt: session.expiresAt,
+    baseUrl: session.baseUrl,
     pairingUrl: buildPairingUrl(session.baseUrl, session.pairingCode, session.pairingToken),
+    lanUrls,
+    isPrivatePreview: isPrivateDevPreviewUrl(session.baseUrl),
   };
 }
 
@@ -340,6 +410,7 @@ wss.on('connection', (ws, req) => {
         const pairingToken = generatePairingToken();
         const expiresAt = Date.now() + PAIRING_CODE_TTL_MS;
         const hostName = sanitizeLabel(msg.hostName, 'Laptop Transmitter', 36);
+        const resolvedBaseUrl = resolveRequestBaseUrl(req, msg.clientOrigin);
 
         const session: HostSession = {
           sessionId,
@@ -352,7 +423,7 @@ wss.on('connection', (ws, req) => {
           streaming: false,
           sourceLabel: 'None',
           receivers: new Map(),
-          baseUrl,
+          baseUrl: resolvedBaseUrl,
         };
 
         sessions.set(sessionId, session);
@@ -381,6 +452,9 @@ wss.on('connection', (ws, req) => {
         session.pairingCode = generateUniquePairingCode();
         session.pairingToken = generatePairingToken();
         session.expiresAt = Date.now() + PAIRING_CODE_TTL_MS;
+        if (msg.clientOrigin) {
+          session.baseUrl = resolveRequestBaseUrl(req, msg.clientOrigin);
+        }
         codeToSessionId.set(session.pairingCode, session.sessionId);
 
         sendJson(ws, {
