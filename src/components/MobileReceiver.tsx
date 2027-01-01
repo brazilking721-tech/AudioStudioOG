@@ -64,6 +64,7 @@ export function MobileReceiver({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [signalingConnected, setSignalingConnected] = useState(true);
   const [connectionAlert, setConnectionAlert] = useState<string | null>(null);
+  const [waitingSlow, setWaitingSlow] = useState(false);
 
   const [localVolume, setLocalVolume] = useState(1);
   const [localMuted, setLocalMuted] = useState(false);
@@ -125,6 +126,15 @@ export function MobileReceiver({
       delayNodeRef.current.delayTime.setTargetAtTime(clampedSec, audioCtxRef.current.currentTime, 0.03);
     }
   }, [syncOffsetMs]);
+
+  useEffect(() => {
+    if (phase !== 'waiting-approval') {
+      setWaitingSlow(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setWaitingSlow(true), 8000);
+    return () => window.clearTimeout(timer);
+  }, [phase]);
 
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -853,9 +863,14 @@ export function MobileReceiver({
                     : `Tap “Allow” on ${hostName || 'your laptop'}.`}
                 </p>
               </div>
-              {(!signalingConnected || connectionAlert) && (
+              {(!signalingConnected || connectionAlert || (phase === 'waiting-approval' && waitingSlow)) && (
                 <div className="p-3 rounded-xl bg-[#FFE48C] border-2 border-[#111111] text-xs font-bold text-[#111111] space-y-2">
-                  <p>{connectionAlert || 'Connection lost — auto-reconnecting…'}</p>
+                  <p>
+                    {connectionAlert ||
+                      (!signalingConnected
+                        ? 'Connection lost — auto-reconnecting…'
+                        : `Still waiting for ${hostName || 'the host'}. Keep the host screen open and awake (do not close or switch away from it), then tap Retry if needed.`)}
+                  </p>
                   <button
                     type="button"
                     onClick={() => void connectWithCode()}

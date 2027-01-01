@@ -123,6 +123,7 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
 
   const [studioSettings, setStudioSettings] = useState<StudioEqSettings>(DEFAULT_STUDIO_SETTINGS);
   const [receivers, setReceivers] = useState<ReceiverEntry[]>([]);
+  const [autoApprove, setAutoApprove] = useState(true);
 
   const studioRef = useRef<AudioStudioEngine | null>(null);
   const dbRef = useRef<Database | null>(null);
@@ -133,6 +134,9 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
   const settingsRef = useRef<StudioEqSettings>(DEFAULT_STUDIO_SETTINGS);
   const streamingRef = useRef(false);
   const receiversRef = useRef<ReceiverEntry[]>([]);
+  const autoApproveRef = useRef(true);
+  const autoApprovingRef = useRef<Set<string>>(new Set());
+  const approveReceiverRef = useRef<(receiverId: string) => Promise<void>>(async () => {});
   const unsubRoomRef = useRef<(() => void) | null>(null);
   const unsubConnRef = useRef<(() => void) | null>(null);
   const bootstrapPromiseRef = useRef<Promise<void> | null>(null);
@@ -143,6 +147,7 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
   settingsRef.current = studioSettings;
   streamingRef.current = streaming;
   receiversRef.current = receivers;
+  autoApproveRef.current = autoApprove;
 
   const broadcastControlUpdate = useCallback(
     (state: Partial<{
@@ -476,6 +481,7 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
         p.pc.close();
       });
       peersRef.current.clear();
+      autoApprovingRef.current.clear();
 
       if (dbRef.current && sessionRef.current) {
         void closeHostRoom(dbRef.current, sessionRef.current.pairingCode);
@@ -515,6 +521,11 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
                 cleanupPeer(existingId);
               }
             }
+            for (const trackedId of Array.from(autoApprovingRef.current)) {
+              if (!incomingIds.has(trackedId)) {
+                autoApprovingRef.current.delete(trackedId);
+              }
+            }
             setReceivers((prev) => {
               const prevMap = new Map(prev.map((r) => [r.receiverId, r]));
               return incoming.map((info) => {
@@ -533,6 +544,14 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
                 };
               });
             });
+            if (autoApproveRef.current) {
+              for (const info of incoming) {
+                if (!info.approved && !autoApprovingRef.current.has(info.receiverId)) {
+                  autoApprovingRef.current.add(info.receiverId);
+                  void approveReceiverRef.current(info.receiverId);
+                }
+              }
+            }
           },
           onError: (err) => {
             if (unmountedRef.current) return;
@@ -690,10 +709,14 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
       const db = dbRef.current;
       const s = sessionRef.current;
       if (!db || !s) return;
+      autoApprovingRef.current.add(receiverId);
       try {
         await setReceiverStatus(db, s.pairingCode, receiverId, 'approved');
       } catch (err) {
-        setStreamError(mapFirebaseError(err, 'permission-denied').message);
+        autoApprovingRef.current.delete(receiverId);
+        const msg = mapFirebaseError(err, 'permission-denied').message;
+        setSignalingError(msg);
+        setStreamError(msg);
         return;
       }
       setReceivers((prev) =>
@@ -707,6 +730,7 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
     },
     [establishPeerForReceiver],
   );
+  approveReceiverRef.current = approveReceiver;
 
   const declineReceiver = useCallback((receiverId: string) => {
     if (dbRef.current && sessionRef.current) {
@@ -909,9 +933,9 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
           </div>
         )}
 
-        {/* Incoming phone approval prompt */}
+        {/* Incoming phone approval prompt (pinned below header so it's never missed) */}
         {pendingReceivers.length > 0 && (
-          <section className="nb-card bg-[#FFE48C] p-4 space-y-2">
+          <section className="sticky top-16 z-20 nb-card bg-[#FFE48C] p-4 space-y-2">
             {pendingReceivers.map((req) => (
               <div
                 key={req.receiverId}
@@ -1124,6 +1148,30 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
                         QR Code
                       </button>
                     </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAutoApprove((prev) => {
+                          const next = !prev;
+                          if (next) {
+                            for (const r of receiversRef.current) {
+                              if (!r.approved && !autoApprovingRef.current.has(r.receiverId)) {
+                                autoApprovingRef.current.add(r.receiverId);
+                                void approveReceiverRef.current(r.receiverId);
+                              }
+                            }
+                          }
+                          return next;
+                        });
+                      }}
+                      className={`w-full min-h-[34px] px-3 py-1 rounded-xl border-2 border-[#111111] text-[11px] font-bold flex items-center justify-between transition-colors ${
+                        autoApprove ? 'bg-[#26D052]/25 text-[#111111]' : 'bg-[#FAF9F5] text-[#111111]/75'
+                      }`}
+                    >
+                      <span>Auto-allow devices with code</span>
+                      <span className="font-mono">{autoApprove ? 'ON' : 'OFF'}</span>
+                    </button>
                   </div>
 
                   {connectTab === 'code' ? (
