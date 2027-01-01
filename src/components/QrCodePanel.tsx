@@ -7,6 +7,7 @@ interface QrCodePanelProps {
   session: HostSessionSnapshot | null;
   signalingState: 'connecting' | 'connected' | 'disconnected';
   onRegenerate: () => void;
+  onRetry?: () => void;
 }
 
 function formatCountdown(msRemaining: number): string {
@@ -45,6 +46,7 @@ export function QrCodePanel({
   session,
   signalingState,
   onRegenerate,
+  onRetry,
 }: QrCodePanelProps) {
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [elapsedMs, setElapsedMs] = useState(0);
@@ -113,18 +115,32 @@ export function QrCodePanel({
     }
   };
 
-  if (signalingState === 'connecting' || !session) {
+  if (!session) {
     return (
-      <div className="py-10 text-center text-sm text-zinc-400">
-        {signalingState === 'disconnected' ? 'Reconnecting…' : 'Getting pairing code…'}
+      <div className="py-10 text-center space-y-3">
+        <p className="text-sm text-zinc-300">
+          {signalingState === 'disconnected'
+            ? 'Connection paused. Retrying…'
+            : 'Getting your QR code…'}
+        </p>
+        {onRetry && (
+          <button
+            type="button"
+            onClick={onRetry}
+            className="min-h-[36px] px-4 py-1.5 rounded-lg border border-white/12 text-xs font-medium text-zinc-200 hover:bg-white/[0.06] inline-flex items-center gap-1.5"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Retry now
+          </button>
+        )}
       </div>
     );
   }
 
   return (
-    <div className="flex flex-col sm:flex-row items-center sm:items-start gap-6">
-      {/* Crisp QR Box */}
-      <div className="w-[184px] h-[184px] rounded-2xl bg-white p-1.5 flex items-center justify-center shrink-0">
+    <div className="flex flex-col items-center gap-4 text-center">
+      {/* Crisp white QR code */}
+      <div className="w-[180px] h-[180px] rounded-2xl bg-white p-1.5 flex items-center justify-center shrink-0">
         {qrDataUrl && !expired ? (
           <img
             src={qrDataUrl}
@@ -149,80 +165,80 @@ export function QrCodePanel({
         )}
       </div>
 
-      {/* Simple code + actions */}
-      <div className="flex-1 min-w-0 space-y-4 text-center sm:text-left">
-        <div className="space-y-1">
-          <p className="text-xs text-zinc-400">Pairing code</p>
-          <p
-            className={`font-mono tabular-nums text-4xl font-semibold tracking-[0.18em] ${
-              expired ? 'text-zinc-600 line-through' : 'text-zinc-50'
-            }`}
-          >
-            {session.pairingCode.slice(0, 3)} {session.pairingCode.slice(3)}
-          </p>
-          <p className="text-xs text-zinc-500 font-mono tabular-nums">
-            {expired ? 'Expired — generate a new code' : `Valid for ${formatCountdown(remainingMs)}`}
-          </p>
-        </div>
-
-        <div className="flex flex-wrap justify-center sm:justify-start items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void handleCopy(session.pairingCode, 'code')}
-            className="min-h-[38px] px-3.5 py-1.5 rounded-lg border border-white/12 text-xs font-medium text-zinc-200 hover:bg-white/[0.06] inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            {copied === 'code' ? <Check className="w-3.5 h-3.5 text-lime-400" /> : <Copy className="w-3.5 h-3.5" />}
-            {copied === 'code' ? 'Copied' : 'Copy code'}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleCopy(effectiveUrl, 'link')}
-            className="min-h-[38px] px-3.5 py-1.5 rounded-lg border border-white/12 text-xs font-medium text-zinc-200 hover:bg-white/[0.06] inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            {copied === 'link' ? <Check className="w-3.5 h-3.5 text-lime-400" /> : <Copy className="w-3.5 h-3.5" />}
-            {copied === 'link' ? 'Link copied' : 'Copy link'}
-          </button>
-
-          <button
-            type="button"
-            onClick={onRegenerate}
-            className="min-h-[38px] px-3 py-1.5 rounded-lg border border-white/12 text-xs font-medium text-zinc-300 hover:bg-white/[0.06] inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            New
-          </button>
-        </div>
-
-        <div className="flex flex-wrap justify-center sm:justify-start items-center gap-x-4 gap-y-1 text-xs">
-          <a
-            href={effectiveUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-lime-300 hover:text-lime-200 inline-flex items-center gap-1 font-medium"
-          >
-            <ExternalLink className="w-3.5 h-3.5" />
-            Test in new tab
-          </a>
-          <button
-            type="button"
-            onClick={() => setShowCustomUrl((v) => !v)}
-            className="text-zinc-500 hover:text-zinc-300"
-          >
-            {showCustomUrl ? 'Hide link setting' : 'Use custom link'}
-          </button>
-        </div>
-
-        {showCustomUrl && (
-          <input
-            type="text"
-            value={customUrl}
-            onChange={(e) => setCustomUrl(e.target.value)}
-            placeholder="Paste shared link or http://192.168.x.x:3000"
-            className="w-full h-9 rounded-lg bg-black/50 border border-white/12 px-3 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-lime-400/70 focus:outline-none"
-          />
-        )}
+      {/* 6-digit code */}
+      <div className="space-y-0.5">
+        <p
+          className={`font-mono tabular-nums text-3xl font-semibold tracking-[0.2em] ${
+            expired ? 'text-zinc-600 line-through' : 'text-zinc-50'
+          }`}
+        >
+          {session.pairingCode.slice(0, 3)} {session.pairingCode.slice(3)}
+        </p>
+        <p className="text-xs text-zinc-500 font-mono tabular-nums">
+          {expired
+            ? 'Expired — tap New'
+            : `${signalingState === 'disconnected' ? 'Reconnecting · ' : ''}Valid ${formatCountdown(remainingMs)}`}
+        </p>
       </div>
+
+      {/* Action row */}
+      <div className="flex flex-wrap justify-center items-center gap-2">
+        <button
+          type="button"
+          onClick={() => void handleCopy(session.pairingCode, 'code')}
+          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-white/12 text-xs font-medium text-zinc-200 hover:bg-white/[0.06] inline-flex items-center gap-1.5 whitespace-nowrap"
+        >
+          {copied === 'code' ? <Check className="w-3.5 h-3.5 text-lime-400" /> : <Copy className="w-3.5 h-3.5" />}
+          {copied === 'code' ? 'Copied' : 'Copy code'}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void handleCopy(effectiveUrl, 'link')}
+          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-white/12 text-xs font-medium text-zinc-200 hover:bg-white/[0.06] inline-flex items-center gap-1.5 whitespace-nowrap"
+        >
+          {copied === 'link' ? <Check className="w-3.5 h-3.5 text-lime-400" /> : <Copy className="w-3.5 h-3.5" />}
+          {copied === 'link' ? 'Copied' : 'Copy link'}
+        </button>
+
+        <button
+          type="button"
+          onClick={onRegenerate}
+          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-white/12 text-xs font-medium text-zinc-300 hover:bg-white/[0.06] inline-flex items-center gap-1.5 whitespace-nowrap"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          New
+        </button>
+      </div>
+
+      <div className="flex flex-wrap justify-center items-center gap-x-4 gap-y-1 text-xs">
+        <a
+          href={effectiveUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-lime-300 hover:text-lime-200 inline-flex items-center gap-1 font-medium"
+        >
+          <ExternalLink className="w-3.5 h-3.5" />
+          Test in new tab
+        </a>
+        <button
+          type="button"
+          onClick={() => setShowCustomUrl((v) => !v)}
+          className="text-zinc-500 hover:text-zinc-300"
+        >
+          {showCustomUrl ? 'Hide link' : 'Custom link'}
+        </button>
+      </div>
+
+      {showCustomUrl && (
+        <input
+          type="text"
+          value={customUrl}
+          onChange={(e) => setCustomUrl(e.target.value)}
+          placeholder="Paste shared link or http://192.168.x.x:3000"
+          className="w-full h-9 rounded-lg bg-black/50 border border-white/12 px-3 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-lime-400/70 focus:outline-none"
+        />
+      )}
     </div>
   );
 }

@@ -413,7 +413,18 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
     const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
     wsRef.current = ws;
 
+    const openTimeout = window.setTimeout(() => {
+      if (ws.readyState === WebSocket.CONNECTING && wsRef.current === ws) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+    }, 5000);
+
     ws.onopen = () => {
+      window.clearTimeout(openTimeout);
       if (wsRef.current !== ws || unmountedRef.current) return;
       setSignalingState('connected');
       ws.send(
@@ -503,6 +514,7 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
     };
 
     ws.onclose = () => {
+      window.clearTimeout(openTimeout);
       if (keepaliveTimerRef.current !== null) {
         window.clearInterval(keepaliveTimerRef.current);
         keepaliveTimerRef.current = null;
@@ -805,7 +817,7 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-4xl mx-auto px-4 sm:px-8 py-8 space-y-6">
+      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 py-6 space-y-6">
         {/* Incoming phone approval prompt */}
         {pendingReceivers.length > 0 && (
           <section className="rounded-2xl border border-lime-400/40 bg-lime-400/[0.08] p-4 space-y-2">
@@ -842,139 +854,143 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
 
         {activeTab === 'stream' && (
           <div className="space-y-6">
-            {/* Step 1: Sound */}
-            <section className="glass-panel rounded-2xl p-6 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
+            {/* Side-by-side above the fold: Sound + QR Code immediately visible */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+              {/* Step 1: Sound */}
+              <section className="lg:col-span-7 glass-panel rounded-2xl p-5 sm:p-6 flex flex-col justify-between gap-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h1 className="font-display text-lg sm:text-xl font-semibold text-zinc-50">
+                      1. Choose sound
+                    </h1>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      {streaming
+                        ? `Playing: ${activeSourceLabel}`
+                        : 'Pick a source and press Start Streaming.'}
+                    </p>
+                  </div>
+                  <span className={`text-xs font-medium ${streaming ? 'text-lime-400' : 'text-zinc-500'}`}>
+                    {streaming ? 'Live' : 'Ready'}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  {sourceOptions.map((opt) => {
+                    const Icon = opt.icon;
+                    const active = selectedSource === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedSource(opt.id);
+                          setStreamError(null);
+                          if (opt.id === 'file') {
+                            fileInputRef.current?.click();
+                          } else if (streaming) {
+                            void startStreaming(opt.id);
+                          }
+                        }}
+                        className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-lime-400/12 border-lime-400/50 text-zinc-50'
+                            : 'bg-white/[0.02] border-white/[0.08] text-zinc-300 hover:bg-white/[0.06]'
+                        }`}
+                      >
+                        <Icon className={`w-3.5 h-3.5 ${active ? 'text-lime-400' : 'text-zinc-400'}`} />
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {selectedSource === 'input' && (
+                  <select
+                    aria-label="Audio input device"
+                    value={selectedInputId}
+                    onChange={(e) => setSelectedInputId(e.target.value)}
+                    className="h-9 rounded-lg bg-[#141418] border border-white/12 px-3 text-xs text-zinc-100 w-full sm:w-auto"
+                  >
+                    {inputDevices.length === 0 ? (
+                      <option value="">Default microphone / input</option>
+                    ) : (
+                      inputDevices.map((dev, idx) => (
+                        <option key={dev.deviceId || idx} value={dev.deviceId}>
+                          {dev.label || `Audio Input ${idx + 1}`}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                )}
+
+                {streamError && (
+                  <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-200">
+                    {streamError}
+                  </div>
+                )}
+
+                <AudioVisualizer
+                  analyser={studioRef.current?.getAnalyser() ?? null}
+                  active={streaming}
+                  height={96}
+                  barCount={44}
+                  idleLabel="Waves appear when streaming starts"
+                />
+
+                <div className="flex items-center gap-3 border-t border-white/[0.06] pt-3">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setStudioSettings((s) => ({ ...s, masterMuted: !s.masterMuted }))
+                    }
+                    className="min-h-[34px] inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300 shrink-0"
+                  >
+                    {studioSettings.masterMuted ? (
+                      <VolumeX className="w-4 h-4 text-zinc-500" />
+                    ) : (
+                      <Volume2 className="w-4 h-4 text-lime-400" />
+                    )}
+                    Volume
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1.5}
+                    step={0.01}
+                    value={studioSettings.masterVolume}
+                    onChange={(e) =>
+                      setStudioSettings((s) => ({ ...s, masterVolume: Number(e.target.value) }))
+                    }
+                    aria-label="Master volume"
+                    className="soundlink-slider flex-1"
+                  />
+                  <span className="font-mono tabular-nums text-xs text-zinc-300 w-10 text-right shrink-0">
+                    {studioSettings.masterMuted
+                      ? '0%'
+                      : `${Math.round(studioSettings.masterVolume * 100)}%`}
+                  </span>
+                </div>
+              </section>
+
+              {/* Step 2: Connect phone (ALWAYS visible above the fold!) */}
+              <section className="lg:col-span-5 glass-panel rounded-2xl p-5 sm:p-6 flex flex-col justify-between gap-4">
                 <div>
-                  <h1 className="font-display text-xl font-semibold text-zinc-50">
-                    1. Choose sound to share
-                  </h1>
+                  <h2 className="font-display text-lg sm:text-xl font-semibold text-zinc-50">
+                    2. Connect phone
+                  </h2>
                   <p className="text-xs text-zinc-400 mt-0.5">
-                    {streaming
-                      ? `Now streaming: ${activeSourceLabel}`
-                      : 'Pick where the audio comes from, then press Start Streaming.'}
+                    Scan QR or type the 6-digit code on your phone.
                   </p>
                 </div>
-                <span className={`text-xs font-medium ${streaming ? 'text-lime-400' : 'text-zinc-500'}`}>
-                  {streaming ? 'Live' : 'Ready'}
-                </span>
-              </div>
 
-              <div className="flex flex-wrap gap-2">
-                {sourceOptions.map((opt) => {
-                  const Icon = opt.icon;
-                  const active = selectedSource === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedSource(opt.id);
-                        setStreamError(null);
-                        if (opt.id === 'file') {
-                          fileInputRef.current?.click();
-                        } else if (streaming) {
-                          void startStreaming(opt.id);
-                        }
-                      }}
-                      className={`min-h-[40px] px-3.5 py-2 rounded-xl border text-xs sm:text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap ${
-                        active
-                          ? 'bg-lime-400/12 border-lime-400/50 text-zinc-50'
-                          : 'bg-white/[0.02] border-white/[0.08] text-zinc-300 hover:bg-white/[0.06]'
-                      }`}
-                    >
-                      <Icon className={`w-4 h-4 ${active ? 'text-lime-400' : 'text-zinc-400'}`} />
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {selectedSource === 'input' && (
-                <select
-                  aria-label="Audio input device"
-                  value={selectedInputId}
-                  onChange={(e) => setSelectedInputId(e.target.value)}
-                  className="h-10 rounded-lg bg-[#141418] border border-white/12 px-3 text-xs text-zinc-100 min-w-[240px]"
-                >
-                  {inputDevices.length === 0 ? (
-                    <option value="">Default microphone / input</option>
-                  ) : (
-                    inputDevices.map((dev, idx) => (
-                      <option key={dev.deviceId || idx} value={dev.deviceId}>
-                        {dev.label || `Audio Input ${idx + 1}`}
-                      </option>
-                    ))
-                  )}
-                </select>
-              )}
-
-              {streamError && (
-                <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-200">
-                  {streamError}
-                </div>
-              )}
-
-              <AudioVisualizer
-                analyser={studioRef.current?.getAnalyser() ?? null}
-                active={streaming}
-                height={104}
-                barCount={48}
-                idleLabel="Audio waves appear here when streaming starts"
-              />
-
-              <div className="flex items-center gap-4 border-t border-white/[0.06] pt-3">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setStudioSettings((s) => ({ ...s, masterMuted: !s.masterMuted }))
-                  }
-                  className="min-h-[36px] inline-flex items-center gap-2 text-xs font-medium text-zinc-300 shrink-0"
-                >
-                  {studioSettings.masterMuted ? (
-                    <VolumeX className="w-4 h-4 text-zinc-500" />
-                  ) : (
-                    <Volume2 className="w-4 h-4 text-lime-400" />
-                  )}
-                  Volume
-                </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={1.5}
-                  step={0.01}
-                  value={studioSettings.masterVolume}
-                  onChange={(e) =>
-                    setStudioSettings((s) => ({ ...s, masterVolume: Number(e.target.value) }))
-                  }
-                  aria-label="Master volume"
-                  className="soundlink-slider flex-1"
+                <QrCodePanel
+                  session={session}
+                  signalingState={signalingState}
+                  onRegenerate={regenerateCode}
+                  onRetry={connectSignaling}
                 />
-                <span className="font-mono tabular-nums text-xs text-zinc-300 w-10 text-right shrink-0">
-                  {studioSettings.masterMuted
-                    ? '0%'
-                    : `${Math.round(studioSettings.masterVolume * 100)}%`}
-                </span>
-              </div>
-            </section>
-
-            {/* Step 2: Connect phone */}
-            <section className="glass-panel rounded-2xl p-6 space-y-5">
-              <div>
-                <h2 className="font-display text-xl font-semibold text-zinc-50">
-                  2. Connect your phone
-                </h2>
-                <p className="text-xs text-zinc-400 mt-0.5">
-                  Scan with your phone camera or enter the 6-digit code. For Bluetooth speakers, pair the speaker to your phone first.
-                </p>
-              </div>
-
-              <QrCodePanel
-                session={session}
-                signalingState={signalingState}
-                onRegenerate={regenerateCode}
-              />
-            </section>
+              </section>
+            </div>
 
             {/* Step 3: Connected devices */}
             <section className="glass-panel rounded-2xl p-6 space-y-4">
