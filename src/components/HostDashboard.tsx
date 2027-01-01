@@ -1033,15 +1033,13 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
                   </p>
                 </div>
 
-                <div className="py-4 px-4 rounded-xl bg-black/45 border border-white/[0.08] text-center space-y-1">
-                  <p className="font-mono tabular-nums text-3xl sm:text-4xl font-semibold tracking-[0.22em] text-zinc-50">
-                    {session
-                      ? `${session.pairingCode.slice(0, 3)} ${session.pairingCode.slice(3)}`
-                      : '--- ---'}
-                  </p>
-                  <p className="text-xs text-zinc-500">
-                    {session ? 'Expires automatically · Approval required' : 'Waiting for signaling server'}
-                  </p>
+                <div className="py-4 px-3 rounded-xl bg-black/45 border border-white/[0.08] flex items-center justify-center">
+                  <QrCodePanel
+                    session={session}
+                    signalingState={signalingState}
+                    onRegenerate={regenerateCode}
+                    compact
+                  />
                 </div>
 
                 <div className="space-y-2.5">
@@ -1050,7 +1048,7 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
                     onClick={() => setActiveTab('pair')}
                     className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-white/[0.07] hover:bg-white/[0.11] text-sm font-medium text-zinc-100 transition-colors"
                   >
-                    Show QR code
+                    Full QR &amp; pairing options
                   </button>
                   {session && (
                     <a
@@ -1351,9 +1349,6 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
                 session={session}
                 signalingState={signalingState}
                 onRegenerate={regenerateCode}
-                onOpenReceiverPreview={() => {
-                  if (session) onOpenReceiverPreview(session.pairingCode, session.pairingToken);
-                }}
               />
             </div>
 

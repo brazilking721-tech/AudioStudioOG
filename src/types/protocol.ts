@@ -108,6 +108,7 @@ export interface HostSessionSnapshot {
   pairingCode: string;
   pairingToken: string;
   expiresAt: number;
+  ttlMs?: number;
   pairingUrl: string;
   baseUrl?: string;
   lanUrls?: string[];

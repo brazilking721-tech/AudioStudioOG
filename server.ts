@@ -200,6 +200,7 @@ function toSnapshot(session: HostSession): HostSessionSnapshot {
     pairingCode: session.pairingCode,
     pairingToken: session.pairingToken,
     expiresAt: session.expiresAt,
+    ttlMs: Math.max(0, session.expiresAt - Date.now()),
     baseUrl: session.baseUrl,
     pairingUrl: buildPairingUrl(session.baseUrl, session.pairingCode, session.pairingToken),
     lanUrls,

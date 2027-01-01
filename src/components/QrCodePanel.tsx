@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   AlertCircle,
@@ -14,7 +14,7 @@ interface QrCodePanelProps {
   session: HostSessionSnapshot | null;
   signalingState: 'connecting' | 'connected' | 'disconnected';
   onRegenerate: () => void;
-  onOpenReceiverPreview?: () => void;
+  compact?: boolean;
 }
 
 function formatCountdown(msRemaining: number): string {
@@ -24,7 +24,12 @@ function formatCountdown(msRemaining: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-function buildEffectivePairingUrl(baseUrlOverride: string, fallbackUrl: string, code: string, token: string): string {
+function buildEffectivePairingUrl(
+  baseUrlOverride: string,
+  fallbackUrl: string,
+  code: string,
+  token: string,
+): string {
   const trimmed = baseUrlOverride.trim();
   if (!trimmed) return fallbackUrl;
   try {
@@ -70,13 +75,25 @@ export function QrCodePanel({
   session,
   signalingState,
   onRegenerate,
+  compact = false,
 }: QrCodePanelProps) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [qrError, setQrError] = useState<string | null>(null);
-  const [now, setNow] = useState(() => Date.now());
+  const [elapsedMs, setElapsedMs] = useState(0);
   const [copiedKey, setCopiedKey] = useState<'code' | 'link' | null>(null);
   const [customBaseUrl, setCustomBaseUrl] = useState('');
   const [showAddressEditor, setShowAddressEditor] = useState(false);
+
+  // Reset monotonic elapsed timer whenever a new pairing session/token arrives
+  useEffect(() => {
+    setElapsedMs(0);
+    if (!session) return;
+    const startedAt = performance.now();
+    const timer = window.setInterval(() => {
+      setElapsedMs(performance.now() - startedAt);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [session?.sessionId, session?.pairingToken, session?.pairingCode]);
 
   const effectiveUrl = useMemo(() => {
     if (!session) return '';
@@ -100,8 +117,11 @@ export function QrCodePanel({
     }
   }, [customBaseUrl]);
 
-  const remainingMs = session ? Math.max(0, session.expiresAt - now) : 0;
+  // Monotonic countdown prevents false "Expired" state when laptop/phone clocks differ from server
+  const initialTtlMs = session?.ttlMs ?? 300_000;
+  const remainingMs = session ? Math.max(0, initialTtlMs - elapsedMs) : 0;
   const expired = Boolean(session && remainingMs <= 0);
+
   const effectiveIsPrivateDev = useMemo(() => {
     if (!effectiveUrl) return false;
     try {
@@ -111,33 +131,36 @@ export function QrCodePanel({
     }
   }, [effectiveUrl]);
 
-  // Render crisp high-contrast QR directly onto canvas (reliable on all phones & strict CSP)
+  // Generate razor-sharp 512px PNG data URL (immune to XSS, works inside iframes & mobile save)
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !effectiveUrl || expired) return;
+    if (!effectiveUrl || expired) {
+      setQrDataUrl('');
+      return;
+    }
+    let cancelled = false;
     setQrError(null);
-    QRCode.toCanvas(
-      canvas,
-      effectiveUrl,
-      {
-        width: 240,
-        margin: 4,
-        errorCorrectionLevel: 'M',
-        color: {
-          dark: '#000000',
-          light: '#FFFFFF',
-        },
+    QRCode.toDataURL(effectiveUrl, {
+      width: 512,
+      margin: 4,
+      errorCorrectionLevel: 'M',
+      color: {
+        dark: '#000000',
+        light: '#FFFFFF',
       },
-      (err) => {
-        if (err) setQrError('Could not render QR code. Use the 6-digit code or direct link.');
-      },
-    );
+    })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setQrDataUrl('');
+          setQrError('Could not generate QR image. Use the 6-digit code instead.');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [effectiveUrl, expired]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   const copyText = async (value: string, key: 'code' | 'link') => {
     const ok = await copySafely(value);
@@ -148,12 +171,11 @@ export function QrCodePanel({
   };
 
   const downloadQr = () => {
-    const canvas = canvasRef.current;
-    if (!canvas || !session) return;
+    if (!qrDataUrl || !session) return;
     try {
       const a = document.createElement('a');
       a.download = `soundlink-pair-${session.pairingCode}.png`;
-      a.href = canvas.toDataURL('image/png');
+      a.href = qrDataUrl;
       a.click();
     } catch {
       // ignore download block
@@ -162,7 +184,7 @@ export function QrCodePanel({
 
   if (signalingState === 'connecting' || !session) {
     return (
-      <div className="py-10 text-center space-y-2">
+      <div className="py-8 text-center space-y-2">
         <p className="text-sm text-zinc-300">
           {signalingState === 'disconnected'
             ? 'Reconnecting to signaling server…'
@@ -175,25 +197,53 @@ export function QrCodePanel({
     );
   }
 
+  if (compact) {
+    return (
+      <div className="flex flex-col items-center gap-3">
+        <div className="w-[152px] h-[152px] rounded-xl bg-white p-1 flex items-center justify-center overflow-hidden">
+          {qrDataUrl && !expired ? (
+            <img
+              src={qrDataUrl}
+              alt={`QR code for pairing code ${session.pairingCode}`}
+              className="w-full h-full object-contain"
+            />
+          ) : (
+            <span className="text-[11px] text-zinc-900 font-medium text-center px-2">
+              {expired ? 'Expired' : qrError || 'Loading…'}
+            </span>
+          )}
+        </div>
+        <div className="text-center space-y-0.5">
+          <p className="font-mono tabular-nums text-2xl font-semibold tracking-[0.2em] text-zinc-50">
+            {session.pairingCode.slice(0, 3)} {session.pairingCode.slice(3)}
+          </p>
+          <p className="text-xs font-mono tabular-nums text-zinc-500">
+            {expired ? 'Expired' : `Expires in ${formatCountdown(remainingMs)}`}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
-      {/* Helpful notice when viewing from a private ais-dev- preview URL */}
       {effectiveIsPrivateDev && (
         <div className="p-4 rounded-xl border border-amber-400/30 bg-amber-400/[0.06] flex flex-col sm:flex-row sm:items-start gap-3">
           <AlertCircle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
           <div className="space-y-2 text-xs text-zinc-200 leading-relaxed flex-1">
             <p>
-              This QR code currently points to a private preview URL (
+              This preview runs on a private editor URL (
               <span className="font-mono text-amber-200">ais-dev-…</span>
-              ), which may ask your phone to sign in. Open SoundLink using the{' '}
-              <strong className="text-zinc-50">Shared App URL</strong> (or paste it below) so any phone camera opens it directly.
+              ) that blocks phones from opening it directly without signing in. To pair a real phone,{' '}
+              <strong className="text-zinc-50">open the Shared / Published URL on BOTH your laptop and phone</strong>{' '}
+              so both devices connect to the same live server.
             </p>
             <button
               type="button"
               onClick={() => setShowAddressEditor(true)}
               className="text-lime-300 hover:text-lime-200 font-medium underline underline-offset-4"
             >
-              Set custom / shared URL for QR code
+              Change QR address manually
             </button>
           </div>
         </div>
@@ -202,18 +252,16 @@ export function QrCodePanel({
       <div className="grid grid-cols-1 md:grid-cols-[248px_1fr] gap-8 items-start">
         <div className="flex flex-col items-center gap-3">
           <div className="w-[248px] h-[248px] rounded-xl bg-white p-1 flex items-center justify-center overflow-hidden">
-            {!expired && !qrError ? (
-              <canvas
-                ref={canvasRef}
-                width={240}
-                height={240}
-                aria-label={`QR code to pair receiver using code ${session.pairingCode}`}
-                className="w-[240px] h-[240px] block"
+            {qrDataUrl && !expired && !qrError ? (
+              <img
+                src={qrDataUrl}
+                alt={`QR code to pair receiver using code ${session.pairingCode}`}
+                className="w-[240px] h-[240px] object-contain block"
               />
             ) : (
               <div className="text-center px-4 space-y-2">
                 <p className="text-xs font-medium text-zinc-900">
-                  {expired ? 'QR code expired' : qrError}
+                  {expired ? 'QR code expired' : qrError || 'Generating QR…'}
                 </p>
                 {expired && (
                   <button
@@ -229,7 +277,7 @@ export function QrCodePanel({
           </div>
           <div className="flex items-center gap-3 text-xs text-zinc-400">
             <span>Scan with phone camera</span>
-            {!expired && !qrError && (
+            {qrDataUrl && !expired && !qrError && (
               <>
                 <span aria-hidden="true">·</span>
                 <button
@@ -316,13 +364,13 @@ export function QrCodePanel({
               <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-3">
                 <label className="block space-y-1">
                   <span className="text-xs text-zinc-300">
-                    Custom public URL or laptop Wi-Fi IP (updates QR immediately)
+                    Custom URL or laptop Wi-Fi IP (note: laptop and phone must use the same server)
                   </span>
                   <input
                     type="text"
                     value={customBaseUrl}
                     onChange={(e) => setCustomBaseUrl(e.target.value)}
-                    placeholder="https://your-shared-url.example.com or http://192.168.1.10:3000"
+                    placeholder="https://your-published-url.example.com or http://192.168.1.10:3000"
                     className="w-full h-10 rounded-lg bg-black/50 border border-white/12 px-3 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-lime-400/70 focus:outline-none"
                   />
                 </label>
