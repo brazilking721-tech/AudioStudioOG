@@ -28,7 +28,7 @@ export function tuneOpusSdp(sdp: string, qualityMode: QualityMode): string {
     stereo: preset.stereo ? '1' : '0',
     'sprop-stereo': preset.stereo ? '1' : '0',
     maxaveragebitrate: String(preset.bitrateBps),
-    cbr: qualityMode === 'high-quality' ? '0' : '0',
+    cbr: '0',
   };
 
   const fmtpIndex = lines.findIndex((line) =>

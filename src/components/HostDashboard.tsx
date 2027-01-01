@@ -61,6 +61,7 @@ interface PeerRuntime {
   prevPacketsLost: number;
   adaptiveMultiplier: number;
   iceRestarted: boolean;
+  pendingCandidates: RTCIceCandidateInit[];
 }
 
 const DEFAULT_TELEMETRY: PeerTelemetry = {
@@ -79,10 +80,10 @@ const DEFAULT_TELEMETRY: PeerTelemetry = {
 };
 
 interface HostDashboardProps {
-  onOpenReceiverPreview: (code: string, token: string) => void;
+  onSwitchToReceiver: () => void;
 }
 
-export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
+export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
   const [caps] = useState(() => detectDeviceCapabilities());
   const [activeTab, setActiveTab] = useState<NavTab>('stream');
   const [connectTab, setConnectTab] = useState<ConnectTab>('code');
@@ -167,9 +168,27 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
           }),
         }).catch(() => {});
       }
+      peersRef.current.forEach((runtime) => {
+        if (runtime.sender) {
+          void runtime.sender.replaceTrack(null).catch(() => {});
+        }
+      });
       broadcastControlUpdate({ streaming: false });
     };
     studioRef.current = engine;
+
+    const handleBeforeUnload = () => {
+      const s = sessionRef.current;
+      const t = hostTokenRef.current;
+      if (s && t && navigator.sendBeacon) {
+        const blob = new Blob(
+          [JSON.stringify({ sessionId: s.sessionId, hostToken: t, action: 'close' })],
+          { type: 'application/json' },
+        );
+        navigator.sendBeacon('/api/host/action', blob);
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
 
     fetch('/api/ice-config')
       .then((res) => res.json())
@@ -187,7 +206,18 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
 
     return () => {
       unmountedRef.current = true;
+      window.removeEventListener('beforeunload', handleBeforeUnload);
       if (pollTimerRef.current !== null) window.clearInterval(pollTimerRef.current);
+      const s = sessionRef.current;
+      const t = hostTokenRef.current;
+      if (s && t) {
+        void fetch('/api/host/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: s.sessionId, hostToken: t, action: 'close' }),
+          keepalive: true,
+        }).catch(() => {});
+      }
       peersRef.current.forEach((p) => {
         p.dc?.close();
         p.pc.close();
@@ -334,6 +364,7 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
         prevPacketsLost: 0,
         adaptiveMultiplier: 1,
         iceRestarted: false,
+        pendingCandidates: [],
       };
       peersRef.current.set(receiverId, runtime);
 
@@ -525,11 +556,23 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
           if (!runtime) continue;
           if (msg.payload.kind === 'answer' && msg.payload.sdp) {
             await runtime.pc.setRemoteDescription(msg.payload.sdp);
+            const queued = runtime.pendingCandidates.splice(0, runtime.pendingCandidates.length);
+            for (const cand of queued) {
+              try {
+                await runtime.pc.addIceCandidate(cand);
+              } catch {
+                // ignore stale candidate
+              }
+            }
           } else if (msg.payload.kind === 'ice-candidate' && msg.payload.candidate) {
-            try {
-              await runtime.pc.addIceCandidate(msg.payload.candidate);
-            } catch {
-              // ignore stale candidate
+            if (runtime.pc.remoteDescription) {
+              try {
+                await runtime.pc.addIceCandidate(msg.payload.candidate);
+              } catch {
+                // ignore stale candidate
+              }
+            } else {
+              runtime.pendingCandidates.push(msg.payload.candidate);
             }
           }
         }
@@ -813,12 +856,12 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
       />
 
       {/* Crisp 3-zone Neo-Brutalist top bar */}
-      <header className="sticky top-0 z-30 h-16 px-4 sm:px-8 flex items-center justify-between gap-6 border-b-[2.5px] border-[#111111] bg-[#FAF9F5]">
-        <span className="font-display font-extrabold text-xl tracking-tight text-[#111111] whitespace-nowrap shrink-0">
+      <header className="sticky top-0 z-30 h-16 px-3 sm:px-8 flex items-center justify-between gap-2 sm:gap-6 border-b-[2.5px] border-[#111111] bg-[#FAF9F5]">
+        <span className="font-display font-extrabold text-lg sm:text-xl tracking-tight text-[#111111] whitespace-nowrap shrink-0">
           SoundLink
         </span>
 
-        <nav className="flex items-center gap-6 text-sm font-bold">
+        <nav className="flex items-center gap-3.5 sm:gap-6 text-xs sm:text-sm font-bold">
           <button
             type="button"
             onClick={() => setActiveTab('stream')}
@@ -850,7 +893,8 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
                 : 'text-[#111111]/55 border-transparent hover:text-[#111111]'
             }`}
           >
-            Wired &amp; BT
+            <span className="sm:hidden">BT/USB</span>
+            <span className="hidden sm:inline">Wired &amp; BT</span>
           </button>
         </nav>
 
@@ -859,7 +903,7 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
             <button
               type="button"
               onClick={() => void stopStreaming()}
-              className="nb-btn min-h-[40px] px-4 py-2 bg-[#FF4F87] text-[#111111] text-xs sm:text-sm font-bold inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+              className="nb-btn min-h-[38px] px-3 sm:px-4 py-1.5 sm:py-2 bg-[#FF4F87] text-[#111111] text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Square className="w-3.5 h-3.5 fill-current" />
               Stop
@@ -868,16 +912,40 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
             <button
               type="button"
               onClick={() => void startStreaming()}
-              className="nb-btn min-h-[40px] px-4 py-2 bg-[#FFD426] text-[#111111] text-xs sm:text-sm font-bold inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+              className="nb-btn min-h-[38px] px-3 sm:px-4 py-1.5 sm:py-2 bg-[#FFD426] text-[#111111] text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
-              Start Streaming
+              <span className="sm:hidden">Start</span>
+              <span className="hidden sm:inline">Start Streaming</span>
             </button>
           )}
         </div>
       </header>
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 py-6 sm:py-8 space-y-7">
+        {/* Clear one-tap role switch for users opening bare URL on a phone */}
+        <div
+          className={`nb-card bg-[#FFD426] p-4 flex flex-wrap items-center justify-between gap-3 ${
+            caps.isMobile ? '' : 'hidden'
+          }`}
+        >
+          <div className="space-y-0.5">
+            <p className="font-display text-sm font-extrabold text-[#111111]">
+              Want to listen on this phone?
+            </p>
+            <p className="text-xs font-medium text-[#111111]/80">
+              Switch to Receiver mode to type your laptop’s 6-digit code.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onSwitchToReceiver}
+            className="nb-btn min-h-[40px] px-4 py-2 bg-white text-[#111111] text-xs font-extrabold shrink-0"
+          >
+            Enter 6-Digit Code
+          </button>
+        </div>
+
         {/* Bold stacked neo-brutalist headline matching reference */}
         {activeTab === 'stream' && (
           <div className="flex flex-wrap items-end justify-between gap-4">
@@ -886,11 +954,22 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
               <br />
               Stream anywhere.
             </h1>
-            <p className="text-sm font-bold text-[#111111]/70">
-              {streaming
-                ? `Live · ${activeSourceLabel}`
-                : 'Pick a sound and enter the 6-digit code on your phone'}
-            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              <p className="text-sm font-bold text-[#111111]/70">
+                {streaming
+                  ? `Live · ${activeSourceLabel}`
+                  : 'Pick a sound and enter the 6-digit code on your phone'}
+              </p>
+              {!caps.isMobile && (
+                <button
+                  type="button"
+                  onClick={onSwitchToReceiver}
+                  className="nb-btn min-h-[34px] px-3 py-1 bg-white text-[#111111] text-xs font-bold whitespace-nowrap"
+                >
+                  Join as receiver
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -1190,13 +1269,14 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
                               Open this same website on your phone, type the 6 digits, and tap{' '}
                               <span className="font-bold text-[#111111]">Go</span>.
                             </p>
-                            <button
-                              type="button"
-                              onClick={() => onOpenReceiverPreview(session.pairingCode, '')}
-                              className="nb-btn w-full min-h-[38px] px-3 py-1.5 bg-[#FAF9F5] text-[#111111] text-xs font-bold"
+                            <a
+                              href={`/?role=receiver&pair=${session.pairingCode}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="nb-btn w-full min-h-[38px] px-3 py-1.5 bg-[#FAF9F5] text-[#111111] text-xs font-bold inline-flex items-center justify-center"
                             >
-                              Open receiver view on this device
-                            </button>
+                              Test receiver in new tab
+                            </a>
                           </div>
                         </>
                       ) : (
@@ -1265,7 +1345,16 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     {approvedReceivers.map((rec, idx) => {
-                      const isConn = rec.telemetry.connectionState === 'connected';
+                      const state = rec.telemetry.connectionState;
+                      const isConn = state === 'connected';
+                      const isBad = state === 'failed' || state === 'disconnected';
+                      const statusLabel = isConn
+                        ? 'Connected'
+                        : state === 'failed'
+                          ? 'Failed — check Wi-Fi'
+                          : state === 'disconnected'
+                            ? 'Disconnected'
+                            : 'Connecting…';
                       const tileColor = deviceTileColors[idx % deviceTileColors.length];
                       return (
                         <div
@@ -1284,22 +1373,42 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
                                 <p className="font-display text-sm font-bold text-[#111111] truncate">
                                   {rec.deviceName}
                                 </p>
-                                <p className="text-xs font-medium text-[#111111]/60">
-                                  {isConn ? 'Connected' : 'Connecting…'}
+                                <p
+                                  className={`text-xs font-bold ${
+                                    isConn
+                                      ? 'text-[#178A35]'
+                                      : isBad
+                                        ? 'text-[#C2185B]'
+                                        : 'text-[#111111]/60'
+                                  }`}
+                                >
+                                  {statusLabel}
                                   {isConn && rec.telemetry.rttMs !== null
                                     ? ` · ${rec.telemetry.rttMs} ms`
                                     : ''}
                                 </p>
                               </div>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => kickReceiver(rec.receiverId)}
-                              className="nb-btn min-h-[34px] px-2.5 py-1 bg-white text-[#111111] hover:bg-[#FF4F87] text-xs font-bold inline-flex items-center gap-1 shrink-0"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              Remove
-                            </button>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {isBad && (
+                                <button
+                                  type="button"
+                                  onClick={() => void establishPeerForReceiver(rec.receiverId)}
+                                  className="nb-btn min-h-[34px] px-2.5 py-1 bg-[#FFD426] text-[#111111] text-xs font-bold inline-flex items-center gap-1"
+                                >
+                                  <RefreshCw className="w-3 h-3" />
+                                  Retry
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => kickReceiver(rec.receiverId)}
+                                className="nb-btn min-h-[34px] px-2.5 py-1 bg-white text-[#111111] hover:bg-[#FF4F87] text-xs font-bold inline-flex items-center gap-1"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                Remove
+                              </button>
+                            </div>
                           </div>
 
                           <div className="space-y-2 pt-1">

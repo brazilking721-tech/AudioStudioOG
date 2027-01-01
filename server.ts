@@ -438,7 +438,7 @@ cleanupTimer.unref();
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', true);
-app.use(express.json({ limit: '16kb' }));
+app.use(express.json({ limit: '64kb' }));
 
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -633,7 +633,11 @@ app.post('/api/host/action', (req, res) => {
 
   if (action === 'stream-status') {
     session.streaming = Boolean(body.streaming);
-    session.sourceLabel = sanitizeLabel(body.sourceLabel, 'Live Audio', 40);
+    session.sourceLabel = sanitizeLabel(
+      body.sourceLabel,
+      session.streaming ? 'Live Audio' : 'None',
+      40,
+    );
     for (const rec of session.receivers.values()) {
       if (rec.approved) {
         notifyReceiver(rec, {
@@ -643,6 +647,12 @@ app.post('/api/host/action', (req, res) => {
         });
       }
     }
+    res.json({ ok: true });
+    return;
+  }
+
+  if (action === 'close') {
+    cleanupSession(session.sessionId);
     res.json({ ok: true });
     return;
   }
@@ -672,7 +682,10 @@ app.post('/api/host/signal', (req, res) => {
     sdp?: RTCSessionDescriptionInit;
     candidate?: RTCIceCandidateInit;
   };
-  if (!payload || typeof payload.kind !== 'string') {
+  if (
+    !payload ||
+    (payload.kind !== 'offer' && payload.kind !== 'answer' && payload.kind !== 'ice-candidate')
+  ) {
     res.status(400).json({ error: 'Invalid signal payload.' });
     return;
   }
@@ -788,7 +801,10 @@ app.post('/api/receiver/signal', (req, res) => {
     sdp?: RTCSessionDescriptionInit;
     candidate?: RTCIceCandidateInit;
   };
-  if (!payload || typeof payload.kind !== 'string') {
+  if (
+    !payload ||
+    (payload.kind !== 'offer' && payload.kind !== 'answer' && payload.kind !== 'ice-candidate')
+  ) {
     res.status(400).json({ error: 'Invalid signal payload.' });
     return;
   }
@@ -848,7 +864,13 @@ app.get('/api/qr.png', async (req, res) => {
     baseUrl = safeOrigin;
   }
 
-  const url = new URL(baseUrl);
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    res.status(400).send('Invalid base URL.');
+    return;
+  }
   url.searchParams.set('role', 'receiver');
   url.searchParams.set('pair', pair);
   if (token) {
@@ -1157,7 +1179,7 @@ wss.on('connection', (ws, req) => {
           const prev = sessions.get(meta.sessionId);
           if (prev) {
             prev.receivers.delete(meta.receiverId);
-            sendJson(prev.hostWs, { type: 'host:receiver-left', receiverId: meta.receiverId });
+            notifyHost(prev, { type: 'host:receiver-left', receiverId: meta.receiverId });
           }
         }
 
@@ -1260,7 +1282,7 @@ wss.on('connection', (ws, req) => {
       const session = sessions.get(meta.sessionId);
       if (session && session.receivers.has(meta.receiverId)) {
         session.receivers.delete(meta.receiverId);
-        sendJson(session.hostWs, {
+        notifyHost(session, {
           type: 'host:receiver-left',
           receiverId: meta.receiverId,
           reason: 'Connection lost',

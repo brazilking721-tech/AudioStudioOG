@@ -82,7 +82,10 @@ export function QrCodePanel({
       return { effectiveOrigin: defaultOrigin, effectiveUrl: session.pairingUrl };
     }
     try {
-      const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      const isLocal = /^(localhost|127\.0\.0\.1|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(trimmed);
+      const withProto = /^https?:\/\//i.test(trimmed)
+        ? trimmed
+        : `${isLocal ? 'http' : 'https'}://${trimmed}`;
       const base = new URL(withProto);
       if (base.protocol !== 'http:' && base.protocol !== 'https:') {
         return { effectiveOrigin: defaultOrigin, effectiveUrl: session.pairingUrl };
@@ -108,7 +111,7 @@ export function QrCodePanel({
     return `/api/qr.png?${params.toString()}`;
   }, [effectiveOrigin, qrRetryNonce, session]);
 
-  const remainingMs = session ? Math.max(0, (session.ttlMs ?? 300_000) - elapsedMs) : 0;
+  const remainingMs = session ? Math.max(0, (session.ttlMs ?? 600_000) - elapsedMs) : 0;
   const expired = Boolean(session && remainingMs <= 0);
 
   useEffect(() => {

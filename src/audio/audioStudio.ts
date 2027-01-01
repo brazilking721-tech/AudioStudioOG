@@ -400,7 +400,8 @@ export class AudioStudioEngine {
     }
     if (this.activeAudioEl) {
       this.activeAudioEl.pause();
-      this.activeAudioEl.src = '';
+      this.activeAudioEl.removeAttribute('src');
+      this.activeAudioEl.load();
       this.activeAudioEl = null;
     }
     if (this.activeFileUrl) {

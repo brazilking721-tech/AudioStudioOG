@@ -12,8 +12,10 @@ import {
 import { QrScannerModal } from './QrScannerModal';
 import { detectDeviceCapabilities, getShortDeviceName } from '../audio/capabilities';
 import {
+  readPeerStats,
   sendDataChannelMessage,
   tuneOpusSdp,
+  type StatsSnapshotState,
 } from '../audio/webrtcEngine';
 import {
   QUALITY_PRESETS,
@@ -64,6 +66,12 @@ export function MobileReceiver({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showScanner, setShowScanner] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
+  const [rtcState, setRtcState] = useState<RTCPeerConnectionState | 'new'>('new');
+  const [liveStats, setLiveStats] = useState<{
+    rttMs: number | null;
+    bitrateKbps: number | null;
+    codec: string | null;
+  }>({ rttMs: null, bitrateKbps: null, codec: null });
   const [analyserNode, setAnalyserNode] = useState<AnalyserNode | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -79,6 +87,8 @@ export function MobileReceiver({
   const sessionCredsRef = useRef<{ sessionId: string; receiverId: string; receiverToken: string } | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const pollInFlightRef = useRef(false);
+  const pendingCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
+  const statsStateRef = useRef<StatsSnapshotState>({ prevBytes: 0, prevTimestamp: 0 });
   const iceConfigRef = useRef<IceServerConfig>({
     iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
     hasTurn: false,
@@ -91,6 +101,9 @@ export function MobileReceiver({
       localMuted || masterMuted ? 0 : Math.max(0, Math.min(1.5, localVolume * masterVolume));
     if (gainNodeRef.current && audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
       gainNodeRef.current.gain.setTargetAtTime(effective, audioCtxRef.current.currentTime, 0.025);
+    }
+    if (audioElRef.current && !audioElRef.current.muted) {
+      audioElRef.current.volume = Math.max(0, Math.min(1, effective));
     }
   }, [localVolume, localMuted, masterVolume, masterMuted]);
 
@@ -151,11 +164,21 @@ export function MobileReceiver({
 
   const ensurePlaybackGraph = useCallback(
     async (stream: MediaStream | null) => {
+      // Help iOS 17+ route sound to Bluetooth speakers/earbuds even when silent switch is on
+      const navWithSession = navigator as Navigator & { audioSession?: { type: string } };
+      if (navWithSession.audioSession) {
+        try {
+          navWithSession.audioSession.type = 'playback';
+        } catch {
+          // ignore
+        }
+      }
+
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
-      if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+      if (AudioCtx && (!audioCtxRef.current || audioCtxRef.current.state === 'closed')) {
         const ctx = new AudioCtx({ latencyHint: 'interactive' });
         const delay = ctx.createDelay(0.5);
         delay.delayTime.value = Math.max(0, Math.min(0.5, syncOffsetMs / 1000));
@@ -170,6 +193,10 @@ export function MobileReceiver({
         gain.connect(analyser);
         analyser.connect(ctx.destination);
 
+        ctx.onstatechange = () => {
+          setAudioUnlocked(ctx.state === 'running');
+        };
+
         audioCtxRef.current = ctx;
         delayNodeRef.current = delay;
         gainNodeRef.current = gain;
@@ -177,36 +204,55 @@ export function MobileReceiver({
       }
 
       const ctx = audioCtxRef.current;
-      if (ctx.state === 'suspended') {
+      let ctxRunning = Boolean(ctx && ctx.state === 'running');
+      if (ctx && ctx.state === 'suspended') {
         try {
           await ctx.resume();
         } catch {
-          setAudioUnlocked(false);
+          // Autoplay blocked — user must tap Enable Sound
         }
+        ctxRunning = (ctx.state as AudioContextState) === 'running';
       }
-      if (ctx.state === 'running') setAudioUnlocked(true);
 
-      if (stream && delayNodeRef.current) {
-        if (streamSourceRef.current) {
-          try {
-            streamSourceRef.current.disconnect();
-          } catch {
-            // ignore
+      if (stream) {
+        let routedViaWebAudio = false;
+        if (ctx && delayNodeRef.current && ctxRunning) {
+          if (streamSourceRef.current) {
+            try {
+              streamSourceRef.current.disconnect();
+            } catch {
+              // ignore
+            }
           }
-        }
-        try {
-          const src = ctx.createMediaStreamSource(stream);
-          src.connect(delayNodeRef.current);
-          streamSourceRef.current = src;
-        } catch {
-          // ignore
+          try {
+            const src = ctx.createMediaStreamSource(stream);
+            src.connect(delayNodeRef.current);
+            streamSourceRef.current = src;
+            routedViaWebAudio = true;
+          } catch {
+            routedViaWebAudio = false;
+          }
         }
 
         if (audioElRef.current) {
           audioElRef.current.srcObject = stream;
-          audioElRef.current.muted = true;
-          audioElRef.current.play().catch(() => {});
+          // Mute <audio> when WebAudio handles gain/delay/analyser; unmute as direct fallback
+          audioElRef.current.muted = routedViaWebAudio;
+          if (!routedViaWebAudio) {
+            const effective = localMuted || masterMuted ? 0 : Math.min(1, localVolume * masterVolume);
+            audioElRef.current.volume = effective;
+          }
+          try {
+            await audioElRef.current.play();
+            setAudioUnlocked(routedViaWebAudio ? ctxRunning : true);
+          } catch {
+            setAudioUnlocked(routedViaWebAudio && ctxRunning);
+          }
+        } else {
+          setAudioUnlocked(ctxRunning);
         }
+      } else {
+        setAudioUnlocked(ctxRunning);
       }
     },
     [localMuted, localVolume, masterMuted, masterVolume, syncOffsetMs],
@@ -214,7 +260,6 @@ export function MobileReceiver({
 
   const unlockAudio = useCallback(async () => {
     await ensurePlaybackGraph(remoteStreamRef.current);
-    setAudioUnlocked(true);
   }, [ensurePlaybackGraph]);
 
   const teardownPeer = useCallback(() => {
@@ -222,6 +267,8 @@ export function MobileReceiver({
     dcRef.current = null;
     pcRef.current?.close();
     pcRef.current = null;
+    pendingCandidatesRef.current = [];
+    statsStateRef.current = { prevBytes: 0, prevTimestamp: 0 };
     try {
       streamSourceRef.current?.disconnect();
     } catch {
@@ -229,7 +276,13 @@ export function MobileReceiver({
     }
     streamSourceRef.current = null;
     remoteStreamRef.current = null;
+    if (audioElRef.current) {
+      audioElRef.current.pause();
+      audioElRef.current.srcObject = null;
+    }
     setHasRemoteAudio(false);
+    setRtcState('new');
+    setLiveStats({ rttMs: null, bitrateKbps: null, codec: null });
   }, []);
 
   const applyJitterBufferTarget = useCallback((pc: RTCPeerConnection, mode: QualityMode) => {
@@ -250,6 +303,10 @@ export function MobileReceiver({
     teardownPeer();
     const pc = new RTCPeerConnection({ iceServers: iceConfigRef.current.iceServers });
     pcRef.current = pc;
+
+    pc.onconnectionstatechange = () => {
+      setRtcState(pc.connectionState);
+    };
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
@@ -360,6 +417,17 @@ export function MobileReceiver({
           const pc = pcRef.current ?? setupPeerConnection();
           if (msg.payload.kind === 'offer' && msg.payload.sdp) {
             await pc.setRemoteDescription(msg.payload.sdp);
+            const queued = pendingCandidatesRef.current.splice(
+              0,
+              pendingCandidatesRef.current.length,
+            );
+            for (const cand of queued) {
+              try {
+                await pc.addIceCandidate(cand);
+              } catch {
+                // ignore stale candidate
+              }
+            }
             const rawAnswer = await pc.createAnswer();
             const tunedSdp = rawAnswer.sdp
               ? tuneOpusSdp(rawAnswer.sdp, qualityModeRef.current)
@@ -368,10 +436,14 @@ export function MobileReceiver({
             await sendReceiverSignal({ kind: 'answer', sdp: pc.localDescription });
             applyJitterBufferTarget(pc, qualityModeRef.current);
           } else if (msg.payload.kind === 'ice-candidate' && msg.payload.candidate) {
-            try {
-              await pc.addIceCandidate(msg.payload.candidate);
-            } catch {
-              // ignore
+            if (pc.remoteDescription) {
+              try {
+                await pc.addIceCandidate(msg.payload.candidate);
+              } catch {
+                // ignore stale candidate
+              }
+            } else {
+              pendingCandidatesRef.current.push(msg.payload.candidate);
             }
           }
         }
@@ -419,6 +491,9 @@ export function MobileReceiver({
           error?: string;
         };
         if (!res.ok || !data.sessionId || !data.receiverId || !data.receiverToken) {
+          if (res.status === 403) {
+            setTokenInput('');
+          }
           setPhase('pair');
           setErrorMsg(data.error || 'Pairing code is invalid or expired.');
           return;
@@ -457,6 +532,39 @@ export function MobileReceiver({
     setPhase('pair');
     setErrorMsg(null);
   }, [stopPolling, teardownPeer]);
+
+  useEffect(() => {
+    if (phase !== 'connected') return;
+    const timer = window.setInterval(async () => {
+      const pc = pcRef.current;
+      if (!pc || pc.connectionState !== 'connected') return;
+      try {
+        const { telemetry, nextState } = await readPeerStats(
+          pc,
+          'inbound',
+          statsStateRef.current,
+        );
+        statsStateRef.current = nextState;
+        const rttMs = telemetry.rttMs ?? null;
+        const bitrateKbps = telemetry.bitrateKbps ?? null;
+        const codec = telemetry.codec ?? null;
+        setLiveStats({ rttMs, bitrateKbps, codec });
+        sendDataChannelMessage(dcRef.current, {
+          type: 'receiver:telemetry',
+          rttMs,
+          jitterMs: telemetry.jitterMs ?? null,
+          packetsLost: telemetry.packetsLost ?? null,
+          bitrateKbps,
+          codec,
+          candidateType: telemetry.candidateType ?? null,
+          audioPlaying: Boolean(hasRemoteAudio && audioUnlocked && hostStreaming),
+        });
+      } catch {
+        // ignore
+      }
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [audioUnlocked, hasRemoteAudio, hostStreaming, phase]);
 
   useEffect(() => {
     return () => {
@@ -611,6 +719,12 @@ export function MobileReceiver({
                 className="w-full h-11 rounded-xl bg-white border-2 border-[#111111] shadow-[2px_2px_0_#111111] px-3.5 text-sm font-bold text-[#111111] placeholder:text-[#111111]/35 focus:outline-none"
               />
 
+              {initialCode && codeInput.length === 6 && !errorMsg && (
+                <p className="text-xs font-bold text-[#178A35] text-center">
+                  Code ready — tap Go to connect
+                </p>
+              )}
+
               {errorMsg && (
                 <div className="p-3 rounded-xl bg-[#FF4F87]/25 border-2 border-[#111111] text-xs font-bold text-[#111111] text-center">
                   {errorMsg}
@@ -718,30 +832,61 @@ export function MobileReceiver({
         {phase === 'connected' && (
           <div className="space-y-6">
             <div className="space-y-1">
-              <p className="text-xs font-bold text-[#178A35]">
-                Connected to {hostName || 'Laptop'}
+              <p
+                className={`text-xs font-bold ${
+                  rtcState === 'failed' || rtcState === 'disconnected'
+                    ? 'text-[#C2185B]'
+                    : rtcState === 'connected'
+                      ? 'text-[#178A35]'
+                      : 'text-[#111111]/65'
+                }`}
+              >
+                {rtcState === 'failed'
+                  ? `Audio link failed — connect both devices to same Wi-Fi`
+                  : rtcState === 'disconnected'
+                    ? `Audio link interrupted — reconnecting…`
+                    : rtcState === 'connected'
+                      ? `Connected to ${hostName || 'Laptop'}${liveStats.rttMs !== null ? ` · ${liveStats.rttMs} ms` : ''}${liveStats.bitrateKbps !== null ? ` · ${liveStats.bitrateKbps} kbps` : ''}`
+                      : `Connecting audio to ${hostName || 'Laptop'}…`}
               </p>
               <h1 className="font-display font-extrabold text-4xl leading-tight tracking-[-0.03em] text-[#111111]">
-                {hasRemoteAudio && hostStreaming ? 'Listening Live' : 'Ready to Play'}
+                {rtcState === 'failed'
+                  ? 'Audio Blocked'
+                  : rtcState !== 'connected'
+                    ? 'Linking Audio…'
+                    : hasRemoteAudio && hostStreaming
+                      ? 'Listening Live'
+                      : 'Ready to Play'}
               </h1>
             </div>
+
+            {rtcState === 'failed' && (
+              <div className="p-3.5 rounded-xl bg-[#FFE48C] border-2 border-[#111111] text-xs font-bold text-[#111111]">
+                Your phone and laptop could not reach each other directly. Keep both on the same
+                Wi-Fi or Hotspot, then disconnect and enter the 6-digit code again.
+              </div>
+            )}
 
             <div>
               <span className="nb-folder-tab bg-[#26D052]" aria-hidden="true" />
               <div className="nb-card p-5 space-y-4">
                 <AudioVisualizer
                   analyser={analyserNode}
-                  active={hasRemoteAudio && audioUnlocked && hostStreaming}
+                  active={rtcState === 'connected' && hasRemoteAudio && audioUnlocked && hostStreaming}
                   height={136}
                   barCount={36}
                   idleLabel={
-                    !audioUnlocked
-                      ? 'Tap Enable Sound below'
-                      : 'Waiting for laptop to start streaming'
+                    rtcState === 'failed'
+                      ? 'Audio connection failed'
+                      : rtcState !== 'connected'
+                        ? 'Connecting audio link…'
+                        : !audioUnlocked
+                          ? 'Tap Enable Sound below'
+                          : 'Waiting for laptop to start streaming'
                   }
                 />
 
-                {!audioUnlocked && (
+                {!audioUnlocked && rtcState !== 'failed' && (
                   <button
                     type="button"
                     onClick={unlockAudio}
