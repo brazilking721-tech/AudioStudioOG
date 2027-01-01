@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express from 'express';
+import QRCode from 'qrcode';
 import { WebSocketServer, WebSocket } from 'ws';
 import type {
   ClientToServerMessage,
@@ -27,6 +28,8 @@ const PAIRING_CODE_TTL_MS = Math.max(
 );
 const MAX_RECEIVERS_PER_SESSION = 8;
 const MAX_JOIN_ATTEMPTS_PER_MINUTE = 25;
+const MAX_QR_REQUESTS_PER_MINUTE = 120;
+const HOST_DISCONNECT_GRACE_MS = 45_000;
 const WS_MAX_PAYLOAD = 64 * 1024;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
@@ -46,7 +49,8 @@ interface HostSession {
   pairingCode: string;
   pairingToken: string;
   expiresAt: number;
-  hostWs: WebSocket;
+  hostWs: WebSocket | null;
+  disconnectTimer: ReturnType<typeof setTimeout> | null;
   streaming: boolean;
   sourceLabel: string;
   receivers: Map<string, ReceiverRecord>;
@@ -64,6 +68,7 @@ const sessions = new Map<string, HostSession>();
 const codeToSessionId = new Map<string, string>();
 const socketMeta = new WeakMap<WebSocket, SocketMeta>();
 const joinAttemptsByIp = new Map<string, number[]>();
+const qrRequestsByIp = new Map<string, number[]>();
 
 function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
@@ -208,22 +213,26 @@ function toSnapshot(session: HostSession): HostSessionSnapshot {
   };
 }
 
-function sendJson(ws: WebSocket, message: ServerToClientMessage): void {
-  if (ws.readyState === WebSocket.OPEN) {
+function sendJson(ws: WebSocket | null | undefined, message: ServerToClientMessage): void {
+  if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(message));
   }
 }
 
-function checkRateLimit(ip: string): boolean {
+function checkRateLimit(
+  ip: string,
+  bucket: Map<string, number[]> = joinAttemptsByIp,
+  maxPerMinute: number = MAX_JOIN_ATTEMPTS_PER_MINUTE,
+): boolean {
   const now = Date.now();
   const windowStart = now - 60_000;
-  const recent = (joinAttemptsByIp.get(ip) || []).filter((ts) => ts > windowStart);
-  if (recent.length >= MAX_JOIN_ATTEMPTS_PER_MINUTE) {
-    joinAttemptsByIp.set(ip, recent);
+  const recent = (bucket.get(ip) || []).filter((ts) => ts > windowStart);
+  if (recent.length >= maxPerMinute) {
+    bucket.set(ip, recent);
     return false;
   }
   recent.push(now);
-  joinAttemptsByIp.set(ip, recent);
+  bucket.set(ip, recent);
   return true;
 }
 
@@ -259,9 +268,65 @@ function verifyHost(sessionId: string, hostToken: string): HostSession | null {
   return session;
 }
 
+function scheduleSessionCleanup(session: HostSession): void {
+  if (session.disconnectTimer) {
+    clearTimeout(session.disconnectTimer);
+  }
+  session.disconnectTimer = setTimeout(() => {
+    const current = sessions.get(session.sessionId);
+    if (current && (!current.hostWs || current.hostWs.readyState !== WebSocket.OPEN)) {
+      cleanupSession(session.sessionId);
+    }
+  }, HOST_DISCONNECT_GRACE_MS);
+  session.disconnectTimer.unref();
+}
+
+function createHostSession(
+  req: http.IncomingMessage,
+  hostNameRaw: unknown,
+  clientOriginRaw: unknown,
+  ws: WebSocket | null,
+): { session: HostSession; hostToken: string } {
+  const sessionId = crypto.randomBytes(12).toString('base64url');
+  const hostToken = crypto.randomBytes(24).toString('base64url');
+  const pairingCode = generateUniquePairingCode();
+  const pairingToken = generatePairingToken();
+  const expiresAt = Date.now() + PAIRING_CODE_TTL_MS;
+  const hostName = sanitizeLabel(hostNameRaw, 'Laptop Transmitter', 36);
+  const resolvedBaseUrl = resolveRequestBaseUrl(req, clientOriginRaw);
+
+  const session: HostSession = {
+    sessionId,
+    hostTokenHash: hashToken(hostToken),
+    hostName,
+    pairingCode,
+    pairingToken,
+    expiresAt,
+    hostWs: ws,
+    disconnectTimer: null,
+    streaming: false,
+    sourceLabel: 'None',
+    receivers: new Map(),
+    baseUrl: resolvedBaseUrl,
+  };
+
+  sessions.set(sessionId, session);
+  codeToSessionId.set(pairingCode, sessionId);
+
+  if (!ws) {
+    scheduleSessionCleanup(session);
+  }
+
+  return { session, hostToken };
+}
+
 function cleanupSession(sessionId: string): void {
   const session = sessions.get(sessionId);
   if (!session) return;
+  if (session.disconnectTimer) {
+    clearTimeout(session.disconnectTimer);
+    session.disconnectTimer = null;
+  }
   codeToSessionId.delete(session.pairingCode);
   for (const receiver of session.receivers.values()) {
     sendJson(receiver.ws, { type: 'receiver:host-disconnected' });
@@ -289,6 +354,11 @@ const cleanupTimer = setInterval(() => {
     const valid = times.filter((t) => t > cutoff);
     if (valid.length === 0) joinAttemptsByIp.delete(ip);
     else joinAttemptsByIp.set(ip, valid);
+  }
+  for (const [ip, times] of qrRequestsByIp.entries()) {
+    const valid = times.filter((t) => t > cutoff);
+    if (valid.length === 0) qrRequestsByIp.delete(ip);
+    else qrRequestsByIp.set(ip, valid);
   }
 }, 15_000);
 cleanupTimer.unref();
@@ -352,6 +422,102 @@ app.get('/api/pair/validate', (req, res) => {
   });
 });
 
+app.post('/api/host/session', (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkRateLimit(clientIp)) {
+    res.status(429).json({ error: 'Too many session requests. Please wait a moment.' });
+    return;
+  }
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const { session, hostToken } = createHostSession(req, body.hostName, body.clientOrigin, null);
+  res.json({
+    session: toSnapshot(session),
+    hostToken,
+    serverTime: Date.now(),
+  });
+});
+
+app.post('/api/host/regenerate', (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkRateLimit(clientIp)) {
+    res.status(429).json({ error: 'Too many refresh requests. Please wait a moment.' });
+    return;
+  }
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
+  const hostToken = typeof body.hostToken === 'string' ? body.hostToken : '';
+  const session = verifyHost(sessionId, hostToken);
+  if (!session) {
+    res.status(401).json({ error: 'Session expired. Creating a new pairing code.' });
+    return;
+  }
+  codeToSessionId.delete(session.pairingCode);
+  session.pairingCode = generateUniquePairingCode();
+  session.pairingToken = generatePairingToken();
+  session.expiresAt = Date.now() + PAIRING_CODE_TTL_MS;
+  if (body.clientOrigin) {
+    session.baseUrl = resolveRequestBaseUrl(req, body.clientOrigin);
+  }
+  codeToSessionId.set(session.pairingCode, session.sessionId);
+  res.json({
+    session: toSnapshot(session),
+    serverTime: Date.now(),
+  });
+});
+
+app.get('/api/qr.png', async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkRateLimit(clientIp, qrRequestsByIp, MAX_QR_REQUESTS_PER_MINUTE)) {
+    res.status(429).send('Too many QR requests.');
+    return;
+  }
+
+  const pair = typeof req.query.pair === 'string' ? req.query.pair.replace(/\D/g, '') : '';
+  const token = typeof req.query.t === 'string' ? req.query.t.trim() : '';
+  const rawBase = typeof req.query.base === 'string' ? req.query.base.trim() : '';
+
+  if (pair.length !== 6) {
+    res.status(400).send('Invalid pairing code.');
+    return;
+  }
+  if (token && !/^[A-Za-z0-9_-]{8,64}$/.test(token)) {
+    res.status(400).send('Invalid pairing token.');
+    return;
+  }
+
+  let baseUrl = resolveRequestBaseUrl(req);
+  if (rawBase) {
+    const safeOrigin = sanitizeClientOrigin(rawBase);
+    if (!safeOrigin) {
+      res.status(400).send('Invalid base URL.');
+      return;
+    }
+    baseUrl = safeOrigin;
+  }
+
+  const url = new URL(baseUrl);
+  url.searchParams.set('role', 'receiver');
+  url.searchParams.set('pair', pair);
+  if (token) {
+    url.searchParams.set('t', token);
+  }
+
+  try {
+    const png = await QRCode.toBuffer(url.toString(), {
+      type: 'png',
+      width: 400,
+      margin: 4,
+      errorCorrectionLevel: 'M',
+      color: { dark: '#000000', light: '#FFFFFF' },
+    });
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(png);
+  } catch {
+    res.status(500).send('Failed to generate QR image.');
+  }
+});
+
 const server = http.createServer(app);
 const wss = new WebSocketServer({
   server,
@@ -375,7 +541,6 @@ wss.on('connection', (ws, req) => {
     typeof forwardedFor === 'string'
       ? forwardedFor.split(',')[0].trim()
       : req.socket.remoteAddress || 'unknown';
-  const baseUrl = resolveRequestBaseUrl(req);
 
   socketMeta.set(ws, {
     role: null,
@@ -413,35 +578,15 @@ wss.on('connection', (ws, req) => {
 
       case 'host:create': {
         if (meta.role === 'host' && meta.sessionId) {
-          cleanupSession(meta.sessionId);
+          const prev = sessions.get(meta.sessionId);
+          if (prev && prev.hostWs === ws) {
+            cleanupSession(meta.sessionId);
+          }
         }
-        const sessionId = crypto.randomBytes(12).toString('base64url');
-        const hostToken = crypto.randomBytes(24).toString('base64url');
-        const pairingCode = generateUniquePairingCode();
-        const pairingToken = generatePairingToken();
-        const expiresAt = Date.now() + PAIRING_CODE_TTL_MS;
-        const hostName = sanitizeLabel(msg.hostName, 'Laptop Transmitter', 36);
-        const resolvedBaseUrl = resolveRequestBaseUrl(req, msg.clientOrigin);
-
-        const session: HostSession = {
-          sessionId,
-          hostTokenHash: hashToken(hostToken),
-          hostName,
-          pairingCode,
-          pairingToken,
-          expiresAt,
-          hostWs: ws,
-          streaming: false,
-          sourceLabel: 'None',
-          receivers: new Map(),
-          baseUrl: resolvedBaseUrl,
-        };
-
-        sessions.set(sessionId, session);
-        codeToSessionId.set(pairingCode, sessionId);
+        const { session, hostToken } = createHostSession(req, msg.hostName, msg.clientOrigin, ws);
 
         meta.role = 'host';
-        meta.sessionId = sessionId;
+        meta.sessionId = session.sessionId;
         meta.receiverId = null;
 
         sendJson(ws, {
@@ -449,6 +594,57 @@ wss.on('connection', (ws, req) => {
           session: toSnapshot(session),
           hostToken,
           serverTime: Date.now(),
+        });
+        break;
+      }
+
+      case 'host:bind': {
+        const session = verifyHost(msg.sessionId, msg.hostToken);
+        if (!session) {
+          sendJson(ws, {
+            type: 'error',
+            code: 'SESSION_EXPIRED',
+            message: 'Session expired. Creating a fresh pairing code.',
+          });
+          return;
+        }
+        if (session.disconnectTimer) {
+          clearTimeout(session.disconnectTimer);
+          session.disconnectTimer = null;
+        }
+        if (session.hostWs && session.hostWs !== ws) {
+          const oldMeta = socketMeta.get(session.hostWs);
+          if (oldMeta) {
+            oldMeta.sessionId = null;
+            oldMeta.role = null;
+          }
+          try {
+            session.hostWs.close();
+          } catch {
+            // ignore
+          }
+        }
+        session.hostWs = ws;
+        if (msg.clientOrigin) {
+          session.baseUrl = resolveRequestBaseUrl(req, msg.clientOrigin);
+        }
+        meta.role = 'host';
+        meta.sessionId = session.sessionId;
+        meta.receiverId = null;
+
+        const receivers: ReceiverInfo[] = Array.from(session.receivers.values()).map((rec) => ({
+          receiverId: rec.receiverId,
+          deviceName: rec.deviceName,
+          userAgentSummary: rec.userAgentSummary,
+          joinedAt: rec.joinedAt,
+          approved: rec.approved,
+        }));
+
+        sendJson(ws, {
+          type: 'host:bound',
+          session: toSnapshot(session),
+          serverTime: Date.now(),
+          receivers,
         });
         break;
       }
@@ -694,7 +890,11 @@ wss.on('connection', (ws, req) => {
     const meta = socketMeta.get(ws);
     if (!meta) return;
     if (meta.role === 'host' && meta.sessionId) {
-      cleanupSession(meta.sessionId);
+      const session = sessions.get(meta.sessionId);
+      if (session && session.hostWs === ws) {
+        session.hostWs = null;
+        scheduleSessionCleanup(session);
+      }
     } else if (meta.role === 'receiver' && meta.sessionId && meta.receiverId) {
       const session = sessions.get(meta.sessionId);
       if (session && session.receivers.has(meta.receiverId)) {

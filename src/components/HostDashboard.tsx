@@ -117,6 +117,7 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
   const receiversRef = useRef<ReceiverEntry[]>([]);
   const reconnectTimerRef = useRef<number | null>(null);
   const keepaliveTimerRef = useRef<number | null>(null);
+  const bootstrapPromiseRef = useRef<Promise<void> | null>(null);
   const unmountedRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -385,6 +386,51 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
     [cleanupPeer, createOfferForPeer],
   );
 
+  const bootstrapSession = useCallback((): Promise<void> => {
+    if (bootstrapPromiseRef.current) return bootstrapPromiseRef.current;
+
+    const task = (async () => {
+      try {
+        const res = await fetch('/api/host/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            hostName: `${caps.osName} Studio`,
+            clientOrigin: window.location.origin,
+          }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          session?: HostSessionSnapshot;
+          hostToken?: string;
+        };
+        if (unmountedRef.current || !data.session || !data.hostToken || sessionRef.current) return;
+        hostTokenRef.current = data.hostToken;
+        sessionRef.current = data.session;
+        setSession(data.session);
+        setReceivers([]);
+
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'host:bind',
+              sessionId: data.session.sessionId,
+              hostToken: data.hostToken,
+              clientOrigin: window.location.origin,
+            }),
+          );
+        }
+      } catch {
+        // WebSocket fallback will create the session when it connects
+      } finally {
+        bootstrapPromiseRef.current = null;
+      }
+    })();
+
+    bootstrapPromiseRef.current = task;
+    return task;
+  }, [caps.osName]);
+
   const connectSignaling = useCallback(() => {
     if (unmountedRef.current) return;
     if (reconnectTimerRef.current !== null) {
@@ -423,17 +469,35 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
       }
     }, 5000);
 
-    ws.onopen = () => {
+    ws.onopen = async () => {
       window.clearTimeout(openTimeout);
       if (wsRef.current !== ws || unmountedRef.current) return;
       setSignalingState('connected');
-      ws.send(
-        JSON.stringify({
-          type: 'host:create',
-          hostName: `${caps.osName} Studio`,
-          clientOrigin: window.location.origin,
-        }),
-      );
+
+      if (!sessionRef.current && bootstrapPromiseRef.current) {
+        await bootstrapPromiseRef.current;
+      }
+      if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN || unmountedRef.current) return;
+
+      if (sessionRef.current && hostTokenRef.current) {
+        ws.send(
+          JSON.stringify({
+            type: 'host:bind',
+            sessionId: sessionRef.current.sessionId,
+            hostToken: hostTokenRef.current,
+            clientOrigin: window.location.origin,
+          }),
+        );
+      } else {
+        ws.send(
+          JSON.stringify({
+            type: 'host:create',
+            hostName: `${caps.osName} Studio`,
+            clientOrigin: window.location.origin,
+          }),
+        );
+      }
+
       keepaliveTimerRef.current = window.setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'sync:ping', clientSentAt: Date.now() }));
@@ -452,10 +516,16 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
       switch (msg.type) {
         case 'host:created':
           hostTokenRef.current = msg.hostToken;
+          sessionRef.current = msg.session;
           setSession(msg.session);
           setReceivers([]);
           break;
+        case 'host:bound':
+          sessionRef.current = msg.session;
+          setSession(msg.session);
+          break;
         case 'host:regenerated':
+          sessionRef.current = msg.session;
           setSession(msg.session);
           break;
         case 'host:receiver-request':
@@ -504,7 +574,21 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
           break;
         }
         case 'error':
-          setStreamError(msg.message);
+          if (msg.code === 'SESSION_EXPIRED') {
+            hostTokenRef.current = '';
+            sessionRef.current = null;
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'host:create',
+                  hostName: `${caps.osName} Studio`,
+                  clientOrigin: window.location.origin,
+                }),
+              );
+            }
+          } else {
+            setStreamError(msg.message);
+          }
           break;
       }
     };
@@ -527,8 +611,9 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
 
   useEffect(() => {
     unmountedRef.current = false;
+    void bootstrapSession();
     connectSignaling();
-  }, [connectSignaling]);
+  }, [bootstrapSession, connectSignaling]);
 
   useEffect(() => {
     const timer = window.setInterval(async () => {
@@ -646,17 +731,57 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
   }, [pushTrackToAllPeers, sendStreamStatus]);
 
   const regenerateCode = useCallback(() => {
-    if (wsRef.current?.readyState === WebSocket.OPEN && sessionRef.current && hostTokenRef.current) {
-      wsRef.current.send(
-        JSON.stringify({
-          type: 'host:regenerate',
-          sessionId: sessionRef.current.sessionId,
-          hostToken: hostTokenRef.current,
-          clientOrigin: window.location.origin,
-        }),
-      );
+    const currentSession = sessionRef.current;
+    const currentToken = hostTokenRef.current;
+    if (!currentSession || !currentToken) {
+      void bootstrapSession();
+      connectSignaling();
+      return;
     }
-  }, []);
+
+    fetch('/api/host/regenerate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: currentSession.sessionId,
+        hostToken: currentToken,
+        clientOrigin: window.location.origin,
+      }),
+    })
+      .then(async (res) => {
+        if (res.status === 401) {
+          hostTokenRef.current = '';
+          sessionRef.current = null;
+          await bootstrapSession();
+          return;
+        }
+        if (!res.ok) throw new Error('HTTP regenerate failed');
+        const data = (await res.json()) as { session?: HostSessionSnapshot };
+        if (data.session && !unmountedRef.current) {
+          sessionRef.current = data.session;
+          setSession(data.session);
+        }
+      })
+      .catch(() => {
+        if (wsRef.current?.readyState === WebSocket.OPEN && sessionRef.current && hostTokenRef.current) {
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'host:regenerate',
+              sessionId: sessionRef.current.sessionId,
+              hostToken: hostTokenRef.current,
+              clientOrigin: window.location.origin,
+            }),
+          );
+        }
+      });
+  }, [bootstrapSession, connectSignaling]);
+
+  const handleRetryConnection = useCallback(() => {
+    if (!sessionRef.current) {
+      void bootstrapSession();
+    }
+    connectSignaling();
+  }, [bootstrapSession, connectSignaling]);
 
   const approveReceiver = useCallback((receiverId: string) => {
     if (wsRef.current?.readyState === WebSocket.OPEN && sessionRef.current && hostTokenRef.current) {
@@ -987,7 +1112,7 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
                   session={session}
                   signalingState={signalingState}
                   onRegenerate={regenerateCode}
-                  onRetry={connectSignaling}
+                  onRetry={handleRetryConnection}
                 />
               </section>
             </div>

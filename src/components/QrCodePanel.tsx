@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
-import { Check, Copy, ExternalLink, RefreshCw } from 'lucide-react';
+import { AlertTriangle, Check, Copy, ExternalLink, RefreshCw } from 'lucide-react';
 import type { HostSessionSnapshot } from '../types/protocol';
 
 interface QrCodePanelProps {
@@ -48,7 +48,9 @@ export function QrCodePanel({
   onRegenerate,
   onRetry,
 }: QrCodePanelProps) {
-  const [qrDataUrl, setQrDataUrl] = useState('');
+  const [qrMode, setQrMode] = useState<'server' | 'client' | 'failed'>('server');
+  const [clientQrDataUrl, setClientQrDataUrl] = useState('');
+  const [qrRetryNonce, setQrRetryNonce] = useState(0);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [copied, setCopied] = useState<'code' | 'link' | null>(null);
   const [customUrl, setCustomUrl] = useState('');
@@ -64,32 +66,58 @@ export function QrCodePanel({
     return () => window.clearInterval(timer);
   }, [session?.sessionId, session?.pairingToken, session?.pairingCode]);
 
-  const effectiveUrl = useMemo(() => {
-    if (!session) return '';
+  const { effectiveOrigin, effectiveUrl } = useMemo(() => {
+    if (!session) return { effectiveOrigin: '', effectiveUrl: '' };
+    const defaultOrigin =
+      session.baseUrl ||
+      (() => {
+        try {
+          return new URL(session.pairingUrl).origin;
+        } catch {
+          return window.location.origin;
+        }
+      })();
     const trimmed = customUrl.trim();
-    if (!trimmed) return session.pairingUrl;
+    if (!trimmed) {
+      return { effectiveOrigin: defaultOrigin, effectiveUrl: session.pairingUrl };
+    }
     try {
       const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
       const base = new URL(withProto);
-      if (base.protocol !== 'http:' && base.protocol !== 'https:') return session.pairingUrl;
+      if (base.protocol !== 'http:' && base.protocol !== 'https:') {
+        return { effectiveOrigin: defaultOrigin, effectiveUrl: session.pairingUrl };
+      }
       const out = new URL(base.origin);
       out.searchParams.set('role', 'receiver');
       out.searchParams.set('pair', session.pairingCode);
       out.searchParams.set('t', session.pairingToken);
-      return out.toString();
+      return { effectiveOrigin: base.origin, effectiveUrl: out.toString() };
     } catch {
-      return session.pairingUrl;
+      return { effectiveOrigin: defaultOrigin, effectiveUrl: session.pairingUrl };
     }
   }, [customUrl, session]);
+
+  const serverQrUrl = useMemo(() => {
+    if (!session || !effectiveOrigin) return '';
+    const params = new URLSearchParams({
+      pair: session.pairingCode,
+      t: session.pairingToken,
+      base: effectiveOrigin,
+      v: String(qrRetryNonce),
+    });
+    return `/api/qr.png?${params.toString()}`;
+  }, [effectiveOrigin, qrRetryNonce, session]);
 
   const remainingMs = session ? Math.max(0, (session.ttlMs ?? 300_000) - elapsedMs) : 0;
   const expired = Boolean(session && remainingMs <= 0);
 
   useEffect(() => {
-    if (!effectiveUrl || expired) {
-      setQrDataUrl('');
-      return;
-    }
+    setQrMode('server');
+    setClientQrDataUrl('');
+  }, [serverQrUrl]);
+
+  useEffect(() => {
+    if (qrMode !== 'client' || !effectiveUrl || expired) return;
     let cancelled = false;
     QRCode.toDataURL(effectiveUrl, {
       width: 480,
@@ -98,15 +126,15 @@ export function QrCodePanel({
       color: { dark: '#000000', light: '#FFFFFF' },
     })
       .then((url) => {
-        if (!cancelled) setQrDataUrl(url);
+        if (!cancelled) setClientQrDataUrl(url);
       })
       .catch(() => {
-        if (!cancelled) setQrDataUrl('');
+        if (!cancelled) setQrMode('failed');
       });
     return () => {
       cancelled = true;
     };
-  }, [effectiveUrl, expired]);
+  }, [effectiveUrl, expired, qrMode]);
 
   const handleCopy = async (value: string, key: 'code' | 'link') => {
     if (await copySafely(value)) {
@@ -137,31 +165,54 @@ export function QrCodePanel({
     );
   }
 
+  const activeQrSrc = qrMode === 'server' ? serverQrUrl : clientQrDataUrl;
+  const showPrivateWarning = Boolean(session.isPrivatePreview && !customUrl.trim());
+
   return (
-    <div className="flex flex-col items-center gap-4 text-center">
-      {/* Crisp white QR code */}
-      <div className="w-[180px] h-[180px] rounded-2xl bg-white p-1.5 flex items-center justify-center shrink-0">
-        {qrDataUrl && !expired ? (
+    <div className="flex flex-col items-center gap-3.5 text-center">
+      {/* Crisp white QR code (server PNG primary, client data URL fallback) */}
+      <div className="w-[184px] h-[184px] rounded-2xl bg-white p-1.5 flex items-center justify-center shrink-0">
+        {expired ? (
+          <div className="text-center px-3 space-y-2">
+            <p className="text-xs font-medium text-zinc-900">Code expired</p>
+            <button
+              type="button"
+              onClick={onRegenerate}
+              className="px-3 py-1.5 rounded-lg bg-zinc-900 text-white text-xs font-medium"
+            >
+              Refresh
+            </button>
+          </div>
+        ) : qrMode === 'failed' ? (
+          <div className="text-center px-3 space-y-2">
+            <p className="text-xs font-medium text-zinc-900">QR could not load</p>
+            <button
+              type="button"
+              onClick={() => {
+                setQrRetryNonce((n) => n + 1);
+                setQrMode('server');
+              }}
+              className="px-3 py-1.5 rounded-lg bg-zinc-900 text-white text-xs font-medium inline-flex items-center gap-1"
+            >
+              <RefreshCw className="w-3 h-3" />
+              Retry
+            </button>
+          </div>
+        ) : activeQrSrc ? (
           <img
-            src={qrDataUrl}
+            src={activeQrSrc}
             alt={`Scan to connect with code ${session.pairingCode}`}
             className="w-full h-full object-contain rounded-lg"
+            onError={() => {
+              if (qrMode === 'server') {
+                setQrMode('client');
+              } else {
+                setQrMode('failed');
+              }
+            }}
           />
         ) : (
-          <div className="text-center px-3 space-y-2">
-            <p className="text-xs font-medium text-zinc-900">
-              {expired ? 'Code expired' : 'Loading QR…'}
-            </p>
-            {expired && (
-              <button
-                type="button"
-                onClick={onRegenerate}
-                className="px-3 py-1.5 rounded-lg bg-zinc-900 text-white text-xs font-medium"
-              >
-                Refresh
-              </button>
-            )}
-          </div>
+          <p className="text-xs font-medium text-zinc-900">Loading QR…</p>
         )}
       </div>
 
@@ -211,6 +262,16 @@ export function QrCodePanel({
         </button>
       </div>
 
+      {showPrivateWarning && (
+        <div className="w-full rounded-xl bg-amber-400/10 border border-amber-400/30 px-3 py-2 text-left flex items-start gap-2">
+          <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
+          <p className="text-[11px] leading-snug text-amber-100/90">
+            This is a private editor preview link — phones cannot open it directly. Open the{' '}
+            <strong className="font-semibold text-amber-50">Shared / Published link</strong> on both laptop and phone to scan and connect.
+          </p>
+        </div>
+      )}
+
       <div className="flex flex-wrap justify-center items-center gap-x-4 gap-y-1 text-xs">
         <a
           href={effectiveUrl}
@@ -242,3 +303,4 @@ export function QrCodePanel({
     </div>
   );
 }
+

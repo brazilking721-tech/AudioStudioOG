@@ -123,6 +123,7 @@ export interface IceServerConfig {
 // WebSocket signaling message contracts
 export type ClientToServerMessage =
   | { type: 'host:create'; hostName?: string; clientOrigin?: string }
+  | { type: 'host:bind'; sessionId: string; hostToken: string; clientOrigin?: string }
   | { type: 'host:regenerate'; sessionId: string; hostToken: string; clientOrigin?: string }
   | { type: 'host:approve'; sessionId: string; hostToken: string; receiverId: string }
   | { type: 'host:decline'; sessionId: string; hostToken: string; receiverId: string }
@@ -143,6 +144,7 @@ export type ClientToServerMessage =
 
 export type ServerToClientMessage =
   | { type: 'host:created'; session: HostSessionSnapshot; hostToken: string; serverTime: number }
+  | { type: 'host:bound'; session: HostSessionSnapshot; serverTime: number; receivers: ReceiverInfo[] }
   | { type: 'host:regenerated'; session: HostSessionSnapshot }
   | { type: 'host:receiver-request'; receiver: ReceiverInfo }
   | { type: 'host:receiver-approved'; receiverId: string }
