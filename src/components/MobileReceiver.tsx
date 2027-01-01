@@ -9,6 +9,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import type { Database } from 'firebase/database';
 import { QrScannerModal } from './QrScannerModal';
 import { detectDeviceCapabilities, getShortDeviceName } from '../audio/capabilities';
 import {
@@ -17,12 +18,20 @@ import {
   tuneOpusSdp,
   type StatsSnapshotState,
 } from '../audio/webrtcEngine';
+import { mapFirebaseError } from '../signaling/firebaseClient';
+import {
+  joinHostRoom,
+  leaveHostRoom,
+  sendReceiverSignalToHost,
+  subscribeConnectionState,
+  subscribeReceiverRoom,
+} from '../signaling/firebaseSignaling';
+import { getClientIceConfig } from '../signaling/iceConfig';
 import {
   QUALITY_PRESETS,
   type DataChannelMessage,
   type IceServerConfig,
   type QualityMode,
-  type ServerToClientMessage,
 } from '../types/protocol';
 import { AudioVisualizer } from './AudioVisualizer';
 
@@ -53,6 +62,8 @@ export function MobileReceiver({
   const [hostName, setHostName] = useState('');
   const [hostStreaming, setHostStreaming] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [signalingConnected, setSignalingConnected] = useState(true);
+  const [connectionAlert, setConnectionAlert] = useState<string | null>(null);
 
   const [localVolume, setLocalVolume] = useState(1);
   const [localMuted, setLocalMuted] = useState(false);
@@ -84,15 +95,16 @@ export function MobileReceiver({
   const streamSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const qualityModeRef = useRef<QualityMode>('balanced');
-  const sessionCredsRef = useRef<{ sessionId: string; receiverId: string; receiverToken: string } | null>(null);
-  const pollTimerRef = useRef<number | null>(null);
-  const pollInFlightRef = useRef(false);
+  const dbRef = useRef<Database | null>(null);
+  const roomCodeRef = useRef<string | null>(null);
+  const receiverUidRef = useRef<string | null>(null);
+  const unsubRoomRef = useRef<(() => void) | null>(null);
+  const unsubConnRef = useRef<(() => void) | null>(null);
+  const hasConnectedOnceRef = useRef(false);
+  const wasApprovedRef = useRef(false);
   const pendingCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
   const statsStateRef = useRef<StatsSnapshotState>({ prevBytes: 0, prevTimestamp: 0 });
-  const iceConfigRef = useRef<IceServerConfig>({
-    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
-    hasTurn: false,
-  });
+  const iceConfigRef = useRef<IceServerConfig>(getClientIceConfig());
 
   qualityModeRef.current = qualityMode;
 
@@ -115,25 +127,24 @@ export function MobileReceiver({
   }, [syncOffsetMs]);
 
   useEffect(() => {
-    fetch('/api/ice-config')
-      .then((res) => res.json())
-      .then((data: IceServerConfig) => {
-        if (data?.iceServers?.length) iceConfigRef.current = data;
-      })
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  const stopPolling = useCallback(() => {
-    if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
+  const stopListeners = useCallback(() => {
+    if (unsubRoomRef.current) {
+      unsubRoomRef.current();
+      unsubRoomRef.current = null;
     }
+    if (unsubConnRef.current) {
+      unsubConnRef.current();
+      unsubConnRef.current = null;
+    }
+    hasConnectedOnceRef.current = false;
+    wasApprovedRef.current = false;
+    setSignalingConnected(true);
+    setConnectionAlert(null);
   }, []);
 
   const sendReceiverSignal = useCallback(
@@ -142,21 +153,14 @@ export function MobileReceiver({
       sdp?: RTCSessionDescriptionInit | null;
       candidate?: RTCIceCandidateInit;
     }) => {
-      const creds = sessionCredsRef.current;
-      if (!creds) return;
+      const db = dbRef.current;
+      const code = roomCodeRef.current;
+      const uid = receiverUidRef.current;
+      if (!db || !code || !uid) return;
       try {
-        await fetch('/api/receiver/signal', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sessionId: creds.sessionId,
-            receiverId: creds.receiverId,
-            receiverToken: creds.receiverToken,
-            payload,
-          }),
-        });
+        await sendReceiverSignalToHost(db, code, uid, payload);
       } catch {
-        // ignore transient network blip
+        // ignore transient blip — RTDB auto-reconnects
       }
     },
     [],
@@ -365,173 +369,196 @@ export function MobileReceiver({
     return pc;
   }, [applyJitterBufferTarget, deviceName, ensurePlaybackGraph, sendReceiverSignal, teardownPeer]);
 
-  const pollReceiverEvents = useCallback(async () => {
-    const creds = sessionCredsRef.current;
-    if (!creds || pollInFlightRef.current) return;
-    pollInFlightRef.current = true;
-    try {
-      const res = await fetch('/api/receiver/poll', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(creds),
-      });
-      if (res.status === 401) {
-        stopPolling();
-        sessionCredsRef.current = null;
-        teardownPeer();
-        setPhase('disconnected');
-        setErrorMsg('Session ended or laptop closed. Enter the new 6-digit code to reconnect.');
-        return;
-      }
-      if (!res.ok) return;
-      const data = (await res.json()) as { events?: ServerToClientMessage[]; streaming?: boolean };
-      if (typeof data.streaming === 'boolean') setHostStreaming(data.streaming);
-
-      for (const msg of data.events || []) {
-        if (msg.type === 'receiver:approved') {
-          setHostName(msg.hostName);
-          setHostStreaming(msg.streaming);
-          setPhase('connected');
-          setupPeerConnection();
-        } else if (msg.type === 'receiver:declined') {
-          stopPolling();
-          sessionCredsRef.current = null;
-          setPhase('declined');
-          setErrorMsg(msg.reason);
-          teardownPeer();
-        } else if (msg.type === 'receiver:kicked') {
-          stopPolling();
-          sessionCredsRef.current = null;
-          setPhase('disconnected');
-          setErrorMsg('Disconnected by the laptop.');
-          teardownPeer();
-        } else if (msg.type === 'receiver:host-status') {
-          setHostStreaming(msg.streaming);
-        } else if (msg.type === 'receiver:host-disconnected') {
-          stopPolling();
-          sessionCredsRef.current = null;
-          setPhase('disconnected');
-          setErrorMsg('The laptop closed its session.');
-          teardownPeer();
-        } else if (msg.type === 'signal:relay') {
-          const pc = pcRef.current ?? setupPeerConnection();
-          if (msg.payload.kind === 'offer' && msg.payload.sdp) {
-            await pc.setRemoteDescription(msg.payload.sdp);
-            const queued = pendingCandidatesRef.current.splice(
-              0,
-              pendingCandidatesRef.current.length,
-            );
-            for (const cand of queued) {
-              try {
-                await pc.addIceCandidate(cand);
-              } catch {
-                // ignore stale candidate
-              }
-            }
-            const rawAnswer = await pc.createAnswer();
-            const tunedSdp = rawAnswer.sdp
-              ? tuneOpusSdp(rawAnswer.sdp, qualityModeRef.current)
-              : rawAnswer.sdp;
-            await pc.setLocalDescription({ type: rawAnswer.type, sdp: tunedSdp });
-            await sendReceiverSignal({ kind: 'answer', sdp: pc.localDescription });
-            applyJitterBufferTarget(pc, qualityModeRef.current);
-          } else if (msg.payload.kind === 'ice-candidate' && msg.payload.candidate) {
-            if (pc.remoteDescription) {
-              try {
-                await pc.addIceCandidate(msg.payload.candidate);
-              } catch {
-                // ignore stale candidate
-              }
-            } else {
-              pendingCandidatesRef.current.push(msg.payload.candidate);
-            }
-          }
-        }
-      }
-    } catch {
-      // Transient blip — retry next tick seamlessly
-    } finally {
-      pollInFlightRef.current = false;
-    }
-  }, [applyJitterBufferTarget, sendReceiverSignal, setupPeerConnection, stopPolling, teardownPeer]);
-
   const connectWithCode = useCallback(
     async (overrideCode?: string, overrideToken?: string) => {
       const cleanCode = (overrideCode ?? codeInput).replace(/\D/g, '').slice(0, 6);
       const activeToken = overrideToken !== undefined ? overrideToken : tokenInput;
       if (cleanCode.length !== 6) {
-        setErrorMsg('Enter the 6-digit code shown on your laptop.');
+        setErrorMsg('Wrong code — enter all 6 digits shown on your laptop.');
         return;
       }
 
-      stopPolling();
+      // Clean up any prior room before joining again
+      stopListeners();
+      const prevDb = dbRef.current;
+      const prevCode = roomCodeRef.current;
+      const prevUid = receiverUidRef.current;
+      roomCodeRef.current = null;
+      receiverUidRef.current = null;
+      if (prevDb && prevCode && prevUid) {
+        void leaveHostRoom(prevDb, prevCode, prevUid);
+      }
+      teardownPeer();
+
       setErrorMsg(null);
+      setConnectionAlert(null);
       setPhase('connecting');
+      iceConfigRef.current = getClientIceConfig();
 
       if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
         audioCtxRef.current.resume().catch(() => {});
       }
 
       try {
-        const res = await fetch('/api/receiver/join', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            pairingCode: cleanCode,
-            pairingToken: activeToken || undefined,
-            deviceName: deviceName.trim() || getShortDeviceName(),
-            userAgentSummary: `${caps.osName} · ${caps.browserName.replace('Google ', '').replace('Microsoft ', '')}`,
-          }),
+        const joined = await joinHostRoom({
+          pairingCode: cleanCode,
+          pairingToken: activeToken || undefined,
+          deviceName: deviceName.trim() || getShortDeviceName(),
+          userAgentSummary: `${caps.osName} · ${caps.browserName.replace('Google ', '').replace('Microsoft ', '')}`,
         });
-        const data = (await res.json()) as {
-          sessionId?: string;
-          receiverId?: string;
-          receiverToken?: string;
-          hostName?: string;
-          error?: string;
-        };
-        if (!res.ok || !data.sessionId || !data.receiverId || !data.receiverToken) {
-          if (res.status === 403) {
-            setTokenInput('');
-          }
-          setPhase('pair');
-          setErrorMsg(data.error || 'Pairing code is invalid or expired.');
-          return;
-        }
-        sessionCredsRef.current = {
-          sessionId: data.sessionId,
-          receiverId: data.receiverId,
-          receiverToken: data.receiverToken,
-        };
-        setHostName(data.hostName || 'Laptop');
+
+        dbRef.current = joined.db;
+        roomCodeRef.current = joined.code;
+        receiverUidRef.current = joined.receiverUid;
+        hasConnectedOnceRef.current = false;
+        wasApprovedRef.current = false;
+        setHostName(joined.hostName);
+        setHostStreaming(joined.streaming);
         setPhase('waiting-approval');
-        pollTimerRef.current = window.setInterval(() => {
-          void pollReceiverEvents();
-        }, 750);
-        void pollReceiverEvents();
-      } catch {
+
+        unsubConnRef.current = subscribeConnectionState(joined.db, (connected) => {
+          setSignalingConnected(connected);
+          if (connected) {
+            hasConnectedOnceRef.current = true;
+            setConnectionAlert(null);
+          } else if (hasConnectedOnceRef.current) {
+            setConnectionAlert('Connection lost — auto-reconnecting to Firebase…');
+          }
+        });
+
+        unsubRoomRef.current = subscribeReceiverRoom(joined.db, joined.code, joined.receiverUid, {
+          onRoomMeta: (meta) => {
+            if (!meta.exists) {
+              stopListeners();
+              roomCodeRef.current = null;
+              receiverUidRef.current = null;
+              teardownPeer();
+              setPhase('disconnected');
+              setErrorMsg('Connection lost — the laptop closed its session. Tap Retry once it is back.');
+              return;
+            }
+            setHostName(meta.hostName);
+            setHostStreaming(meta.streaming);
+          },
+          onStatusChange: (status) => {
+            if (status === 'approved') {
+              if (!wasApprovedRef.current) {
+                wasApprovedRef.current = true;
+                setPhase('connected');
+                setConnectionAlert(null);
+                setupPeerConnection();
+              }
+            } else if (status === 'declined') {
+              stopListeners();
+              roomCodeRef.current = null;
+              receiverUidRef.current = null;
+              teardownPeer();
+              setPhase('declined');
+              setErrorMsg('Permission denied — the laptop declined this connection. Tap Retry to ask again.');
+            } else if (status === 'kicked') {
+              stopListeners();
+              roomCodeRef.current = null;
+              receiverUidRef.current = null;
+              teardownPeer();
+              setPhase('disconnected');
+              setErrorMsg('Disconnected by the laptop. Enter the code or tap Retry to reconnect.');
+            } else if (status === 'removed') {
+              stopListeners();
+              roomCodeRef.current = null;
+              receiverUidRef.current = null;
+              teardownPeer();
+              setPhase('disconnected');
+              setErrorMsg('Connection lost — session expired or reset. Tap Retry to reconnect.');
+            }
+          },
+          onOffer: async (sdp) => {
+            const pc = pcRef.current ?? setupPeerConnection();
+            try {
+              await pc.setRemoteDescription(sdp);
+              const queued = pendingCandidatesRef.current.splice(
+                0,
+                pendingCandidatesRef.current.length,
+              );
+              for (const cand of queued) {
+                try {
+                  await pc.addIceCandidate(cand);
+                } catch {
+                  // ignore stale candidate
+                }
+              }
+              const rawAnswer = await pc.createAnswer();
+              const tunedSdp = rawAnswer.sdp
+                ? tuneOpusSdp(rawAnswer.sdp, qualityModeRef.current)
+                : rawAnswer.sdp;
+              await pc.setLocalDescription({ type: rawAnswer.type, sdp: tunedSdp });
+              await sendReceiverSignal({ kind: 'answer', sdp: pc.localDescription });
+              applyJitterBufferTarget(pc, qualityModeRef.current);
+            } catch {
+              setConnectionAlert('Audio handshake interrupted — tap Retry if sound does not start.');
+            }
+          },
+          onIceCandidate: async (candidate) => {
+            const pc = pcRef.current ?? setupPeerConnection();
+            if (pc.remoteDescription) {
+              try {
+                await pc.addIceCandidate(candidate);
+              } catch {
+                // ignore stale candidate
+              }
+            } else {
+              pendingCandidatesRef.current.push(candidate);
+            }
+          },
+          onError: (sigErr) => {
+            if (sigErr.code === 'permission-denied' || sigErr.code === 'auth-disabled') {
+              stopListeners();
+              roomCodeRef.current = null;
+              receiverUidRef.current = null;
+              teardownPeer();
+              setPhase('pair');
+              setErrorMsg(sigErr.message);
+            } else {
+              setConnectionAlert(sigErr.message);
+            }
+          },
+        });
+      } catch (err) {
+        const mapped = mapFirebaseError(err, 'connection-lost');
+        if (mapped.code === 'wrong-code' || mapped.code === 'code-expired') {
+          setTokenInput('');
+        }
         setPhase('pair');
-        setErrorMsg('Could not reach the server. Check your internet connection.');
+        setErrorMsg(mapped.message);
       }
     },
-    [caps.browserName, caps.osName, codeInput, deviceName, pollReceiverEvents, stopPolling, tokenInput],
+    [
+      applyJitterBufferTarget,
+      caps.browserName,
+      caps.osName,
+      codeInput,
+      deviceName,
+      sendReceiverSignal,
+      setupPeerConnection,
+      stopListeners,
+      teardownPeer,
+      tokenInput,
+    ],
   );
 
   const disconnect = useCallback(() => {
-    stopPolling();
-    const creds = sessionCredsRef.current;
-    sessionCredsRef.current = null;
-    if (creds) {
-      void fetch('/api/receiver/leave', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(creds),
-      }).catch(() => {});
+    stopListeners();
+    const db = dbRef.current;
+    const code = roomCodeRef.current;
+    const uid = receiverUidRef.current;
+    roomCodeRef.current = null;
+    receiverUidRef.current = null;
+    if (db && code && uid) {
+      void leaveHostRoom(db, code, uid);
     }
     teardownPeer();
     setPhase('pair');
     setErrorMsg(null);
-  }, [stopPolling, teardownPeer]);
+  }, [stopListeners, teardownPeer]);
 
   useEffect(() => {
     if (phase !== 'connected') return;
@@ -568,22 +595,21 @@ export function MobileReceiver({
 
   useEffect(() => {
     return () => {
-      stopPolling();
-      const creds = sessionCredsRef.current;
-      sessionCredsRef.current = null;
-      if (creds) {
-        void fetch('/api/receiver/leave', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(creds),
-        }).catch(() => {});
+      stopListeners();
+      const db = dbRef.current;
+      const code = roomCodeRef.current;
+      const uid = receiverUidRef.current;
+      roomCodeRef.current = null;
+      receiverUidRef.current = null;
+      if (db && code && uid) {
+        void leaveHostRoom(db, code, uid);
       }
       teardownPeer();
       if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
         void audioCtxRef.current.close();
       }
     };
-  }, [stopPolling, teardownPeer]);
+  }, [stopListeners, teardownPeer]);
 
   const toggleFullscreen = async () => {
     try {
@@ -726,8 +752,17 @@ export function MobileReceiver({
               )}
 
               {errorMsg && (
-                <div className="p-3 rounded-xl bg-[#FF4F87]/25 border-2 border-[#111111] text-xs font-bold text-[#111111] text-center">
-                  {errorMsg}
+                <div className="p-3 rounded-xl bg-[#FF4F87]/25 border-2 border-[#111111] text-xs font-bold text-[#111111] text-center space-y-2">
+                  <p>{errorMsg}</p>
+                  {codeInput.length === 6 && (
+                    <button
+                      type="button"
+                      onClick={() => void connectWithCode()}
+                      className="nb-btn min-h-[36px] px-4 py-1 bg-[#FFD426] text-[#111111] text-xs font-bold"
+                    >
+                      Retry
+                    </button>
+                  )}
                 </div>
               )}
             </form>
@@ -818,6 +853,18 @@ export function MobileReceiver({
                     : `Tap “Allow” on ${hostName || 'your laptop'}.`}
                 </p>
               </div>
+              {(!signalingConnected || connectionAlert) && (
+                <div className="p-3 rounded-xl bg-[#FFE48C] border-2 border-[#111111] text-xs font-bold text-[#111111] space-y-2">
+                  <p>{connectionAlert || 'Connection lost — auto-reconnecting…'}</p>
+                  <button
+                    type="button"
+                    onClick={() => void connectWithCode()}
+                    className="nb-btn min-h-[36px] px-4 py-1 bg-white text-[#111111] text-xs font-bold"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
               <button
                 type="button"
                 onClick={disconnect}
@@ -860,10 +907,33 @@ export function MobileReceiver({
               </h1>
             </div>
 
+            {(!signalingConnected || connectionAlert) && (
+              <div className="p-3.5 rounded-xl bg-[#FF4F87]/20 border-2 border-[#111111] text-xs font-bold text-[#111111] flex items-center justify-between gap-3">
+                <span>{connectionAlert || 'Connection lost — auto-reconnecting…'}</span>
+                <button
+                  type="button"
+                  onClick={() => void connectWithCode()}
+                  className="nb-btn min-h-[36px] px-3.5 py-1 bg-[#FFD426] text-[#111111] text-xs font-bold shrink-0"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+
             {rtcState === 'failed' && (
-              <div className="p-3.5 rounded-xl bg-[#FFE48C] border-2 border-[#111111] text-xs font-bold text-[#111111]">
-                Your phone and laptop could not reach each other directly. Keep both on the same
-                Wi-Fi or Hotspot, then disconnect and enter the 6-digit code again.
+              <div className="p-3.5 rounded-xl bg-[#FFE48C] border-2 border-[#111111] text-xs font-bold text-[#111111] space-y-2.5">
+                <p>
+                  Your phone and laptop could not reach each other directly. Keep both on the same
+                  Wi-Fi/Hotspot (or add TURN server details in Netlify for different networks), then
+                  tap Retry.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void connectWithCode()}
+                  className="nb-btn min-h-[38px] px-4 py-1.5 bg-[#FFD426] text-[#111111] text-xs font-bold"
+                >
+                  Retry Connection
+                </button>
               </div>
             )}
 

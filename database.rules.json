@@ -1,0 +1,58 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "rooms": {
+      ".read": false,
+      ".write": false,
+      "$code": {
+        ".read": false,
+        ".write": false,
+        "meta": {
+          ".read": "auth != null && $code.matches(/^[0-9]{6}$/)",
+          ".write": "auth != null && $code.matches(/^[0-9]{6}$/) && ((!data.exists() && newData.child('hostUid').val() === auth.uid) || data.child('hostUid').val() === auth.uid || (data.child('expiresAt').isNumber() && data.child('expiresAt').val() < now && newData.child('hostUid').val() === auth.uid))",
+          ".validate": "!newData.exists() || (newData.hasChildren(['hostUid', 'hostName', 'pairingToken', 'expiresAt', 'streaming']) && newData.child('hostUid').isString() && newData.child('hostName').isString() && newData.child('hostName').val().length <= 40 && newData.child('pairingToken').isString() && newData.child('pairingToken').val().length >= 8 && newData.child('pairingToken').val().length <= 64 && newData.child('expiresAt').isNumber() && newData.child('streaming').isBoolean())"
+        },
+        "receivers": {
+          ".read": "auth != null && root.child('rooms').child($code).child('meta').child('hostUid').val() === auth.uid",
+          ".write": "auth != null && root.child('rooms').child($code).child('meta').child('hostUid').val() === auth.uid",
+          "$receiverUid": {
+            ".read": "auth != null && (auth.uid === $receiverUid || root.child('rooms').child($code).child('meta').child('hostUid').val() === auth.uid)",
+            ".write": "auth != null && root.child('rooms').child($code).child('meta').exists() && ((auth.uid === $receiverUid && ((!newData.exists()) || (newData.child('status').val() === 'waiting' && (!data.exists() || data.child('status').val() !== 'kicked')))) || root.child('rooms').child($code).child('meta').child('hostUid').val() === auth.uid)",
+            ".validate": "!newData.exists() || (newData.hasChildren(['deviceName', 'joinedAt', 'status']) && newData.child('deviceName').isString() && newData.child('deviceName').val().length <= 40 && newData.child('joinedAt').isNumber() && (newData.child('status').val() === 'waiting' || newData.child('status').val() === 'approved' || newData.child('status').val() === 'declined' || newData.child('status').val() === 'kicked'))"
+          }
+        },
+        "hostSignals": {
+          ".write": "auth != null && root.child('rooms').child($code).child('meta').child('hostUid').val() === auth.uid",
+          "$receiverUid": {
+            ".read": "auth != null && (auth.uid === $receiverUid || root.child('rooms').child($code).child('meta').child('hostUid').val() === auth.uid)",
+            ".write": "auth != null && root.child('rooms').child($code).child('meta').child('hostUid').val() === auth.uid",
+            "offer": {
+              ".validate": "!newData.exists() || (newData.hasChildren(['type', 'sdp', 'ts']) && newData.child('type').val() === 'offer' && newData.child('sdp').isString() && newData.child('sdp').val().length <= 65536 && newData.child('ts').isNumber())"
+            },
+            "ice": {
+              "$iceId": {
+                ".validate": "!newData.exists() || (newData.hasChildren(['candidate']) && newData.child('candidate').isString() && newData.child('candidate').val().length <= 2048)"
+              }
+            }
+          }
+        },
+        "receiverSignals": {
+          ".write": "auth != null && root.child('rooms').child($code).child('meta').child('hostUid').val() === auth.uid",
+          "$receiverUid": {
+            ".read": "auth != null && (auth.uid === $receiverUid || root.child('rooms').child($code).child('meta').child('hostUid').val() === auth.uid)",
+            ".write": "auth != null && ((auth.uid === $receiverUid && (!newData.exists() || root.child('rooms').child($code).child('receivers').child($receiverUid).child('status').val() === 'approved')) || root.child('rooms').child($code).child('meta').child('hostUid').val() === auth.uid)",
+            "answer": {
+              ".validate": "!newData.exists() || (newData.hasChildren(['type', 'sdp', 'ts']) && newData.child('type').val() === 'answer' && newData.child('sdp').isString() && newData.child('sdp').val().length <= 65536 && newData.child('ts').isNumber())"
+            },
+            "ice": {
+              "$iceId": {
+                ".validate": "!newData.exists() || (newData.hasChildren(['candidate']) && newData.child('candidate').isString() && newData.child('candidate').val().length <= 2048)"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

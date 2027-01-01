@@ -25,17 +25,28 @@ import {
   tuneOpusSdp,
   type StatsSnapshotState,
 } from '../audio/webrtcEngine';
+import type { Database } from 'firebase/database';
 import {
   DEFAULT_STUDIO_SETTINGS,
   type AudioSourceKind,
   type DataChannelMessage,
   type HostSessionSnapshot,
-  type IceServerConfig,
   type PeerTelemetry,
   type ReceiverInfo,
-  type ServerToClientMessage,
   type StudioEqSettings,
 } from '../types/protocol';
+import { mapFirebaseError } from '../signaling/firebaseClient';
+import {
+  closeHostRoom,
+  createHostRoom,
+  sendHostSignalToReceiver,
+  setReceiverStatus,
+  subscribeConnectionState,
+  subscribeHostRoom,
+  subscribeReceiverSignalsForHost,
+  updateHostStreamStatus,
+} from '../signaling/firebaseSignaling';
+import { getClientIceConfig } from '../signaling/iceConfig';
 import { AudioStudioPanel } from './AudioStudioPanel';
 import { AudioVisualizer } from './AudioVisualizer';
 import { QrCodePanel } from './QrCodePanel';
@@ -62,6 +73,7 @@ interface PeerRuntime {
   adaptiveMultiplier: number;
   iceRestarted: boolean;
   pendingCandidates: RTCIceCandidateInit[];
+  unsubSignals?: () => void;
 }
 
 const DEFAULT_TELEMETRY: PeerTelemetry = {
@@ -88,6 +100,7 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
   const [activeTab, setActiveTab] = useState<NavTab>('stream');
   const [connectTab, setConnectTab] = useState<ConnectTab>('code');
   const [signalingState, setSignalingState] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
+  const [signalingError, setSignalingError] = useState<string | null>(null);
   const [session, setSession] = useState<HostSessionSnapshot | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [codeElapsedMs, setCodeElapsedMs] = useState(0);
@@ -112,18 +125,16 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
   const [receivers, setReceivers] = useState<ReceiverEntry[]>([]);
 
   const studioRef = useRef<AudioStudioEngine | null>(null);
-  const hostTokenRef = useRef<string>('');
+  const dbRef = useRef<Database | null>(null);
   const sessionRef = useRef<HostSessionSnapshot | null>(null);
   const peersRef = useRef<Map<string, PeerRuntime>>(new Map());
-  const iceConfigRef = useRef<IceServerConfig>({
-    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
-    hasTurn: false,
-  });
+  const iceConfigRef = useRef(() => getClientIceConfig());
+  const activeIceRef = useRef(iceConfigRef.current());
   const settingsRef = useRef<StudioEqSettings>(DEFAULT_STUDIO_SETTINGS);
   const streamingRef = useRef(false);
   const receiversRef = useRef<ReceiverEntry[]>([]);
-  const pollTimerRef = useRef<number | null>(null);
-  const pollInFlightRef = useRef(false);
+  const unsubRoomRef = useRef<(() => void) | null>(null);
+  const unsubConnRef = useRef<(() => void) | null>(null);
   const bootstrapPromiseRef = useRef<Promise<void> | null>(null);
   const unmountedRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -155,18 +166,10 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
     engine.onSourceEnded = () => {
       setStreaming(false);
       setActiveSourceLabel('');
-      if (sessionRef.current && hostTokenRef.current) {
-        void fetch('/api/host/action', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sessionId: sessionRef.current.sessionId,
-            hostToken: hostTokenRef.current,
-            action: 'stream-status',
-            streaming: false,
-            sourceLabel: 'None',
-          }),
-        }).catch(() => {});
+      if (dbRef.current && sessionRef.current) {
+        void updateHostStreamStatus(dbRef.current, sessionRef.current.pairingCode, false, 'None').catch(
+          () => {},
+        );
       }
       peersRef.current.forEach((runtime) => {
         if (runtime.sender) {
@@ -178,24 +181,11 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
     studioRef.current = engine;
 
     const handleBeforeUnload = () => {
-      const s = sessionRef.current;
-      const t = hostTokenRef.current;
-      if (s && t && navigator.sendBeacon) {
-        const blob = new Blob(
-          [JSON.stringify({ sessionId: s.sessionId, hostToken: t, action: 'close' })],
-          { type: 'application/json' },
-        );
-        navigator.sendBeacon('/api/host/action', blob);
+      if (dbRef.current && sessionRef.current) {
+        void closeHostRoom(dbRef.current, sessionRef.current.pairingCode);
       }
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
-
-    fetch('/api/ice-config')
-      .then((res) => res.json())
-      .then((data: IceServerConfig) => {
-        if (data?.iceServers?.length) iceConfigRef.current = data;
-      })
-      .catch(() => {});
 
     listAudioInputDevices()
       .then((list) => {
@@ -207,18 +197,15 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
     return () => {
       unmountedRef.current = true;
       window.removeEventListener('beforeunload', handleBeforeUnload);
-      if (pollTimerRef.current !== null) window.clearInterval(pollTimerRef.current);
-      const s = sessionRef.current;
-      const t = hostTokenRef.current;
-      if (s && t) {
-        void fetch('/api/host/action', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessionId: s.sessionId, hostToken: t, action: 'close' }),
-          keepalive: true,
-        }).catch(() => {});
+      unsubRoomRef.current?.();
+      unsubRoomRef.current = null;
+      unsubConnRef.current?.();
+      unsubConnRef.current = null;
+      if (dbRef.current && sessionRef.current) {
+        void closeHostRoom(dbRef.current, sessionRef.current.pairingCode);
       }
       peersRef.current.forEach((p) => {
+        p.unsubSignals?.();
         p.dc?.close();
         p.pc.close();
       });
@@ -257,30 +244,6 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [studioSettings]);
 
-  const sendHostAction = useCallback(
-    async (action: 'approve' | 'decline' | 'kick' | 'stream-status', extra: Record<string, unknown>) => {
-      const s = sessionRef.current;
-      const t = hostTokenRef.current;
-      if (!s || !t) return false;
-      try {
-        const res = await fetch('/api/host/action', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sessionId: s.sessionId,
-            hostToken: t,
-            action,
-            ...extra,
-          }),
-        });
-        return res.ok;
-      } catch {
-        return false;
-      }
-    },
-    [],
-  );
-
   const sendHostSignal = useCallback(
     async (
       targetId: string,
@@ -290,22 +253,13 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
         candidate?: RTCIceCandidateInit;
       },
     ) => {
+      const db = dbRef.current;
       const s = sessionRef.current;
-      const t = hostTokenRef.current;
-      if (!s || !t) return;
+      if (!db || !s) return;
       try {
-        await fetch('/api/host/signal', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sessionId: s.sessionId,
-            hostToken: t,
-            targetId,
-            payload,
-          }),
-        });
-      } catch {
-        // ignore transient signal error
+        await sendHostSignalToReceiver(db, s.pairingCode, targetId, payload);
+      } catch (err) {
+        setSignalingError(mapFirebaseError(err, 'connection-lost').message);
       }
     },
     [],
@@ -313,15 +267,25 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
 
   const sendStreamStatus = useCallback(
     (isStreaming: boolean, label: string) => {
-      void sendHostAction('stream-status', { streaming: isStreaming, sourceLabel: label });
+      if (dbRef.current && sessionRef.current) {
+        void updateHostStreamStatus(
+          dbRef.current,
+          sessionRef.current.pairingCode,
+          isStreaming,
+          label,
+        ).catch((err) => {
+          setSignalingError(mapFirebaseError(err, 'connection-lost').message);
+        });
+      }
       broadcastControlUpdate({ streaming: isStreaming });
     },
-    [broadcastControlUpdate, sendHostAction],
+    [broadcastControlUpdate],
   );
 
   const cleanupPeer = useCallback((receiverId: string) => {
     const runtime = peersRef.current.get(receiverId);
     if (runtime) {
+      runtime.unsubSignals?.();
       runtime.dc?.close();
       runtime.pc.close();
       peersRef.current.delete(receiverId);
@@ -344,7 +308,7 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
     async (receiverId: string) => {
       cleanupPeer(receiverId);
 
-      const pc = new RTCPeerConnection({ iceServers: iceConfigRef.current.iceServers });
+      const pc = new RTCPeerConnection({ iceServers: activeIceRef.current.iceServers });
       const dc = pc.createDataChannel('soundlink-control', { ordered: true });
       const outStream = studioRef.current?.getOutputStream();
       const audioTrack = outStream?.getAudioTracks()[0] ?? null;
@@ -458,6 +422,37 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
         }
       };
 
+      const db = dbRef.current;
+      const s = sessionRef.current;
+      if (db && s) {
+        runtime.unsubSignals = subscribeReceiverSignalsForHost(db, s.pairingCode, receiverId, {
+          onAnswer: (sdp) => {
+            void (async () => {
+              try {
+                await runtime.pc.setRemoteDescription(sdp);
+                const queued = runtime.pendingCandidates.splice(0, runtime.pendingCandidates.length);
+                for (const cand of queued) {
+                  try {
+                    await runtime.pc.addIceCandidate(cand);
+                  } catch {
+                    // ignore stale candidate
+                  }
+                }
+              } catch {
+                // ignore duplicate/out-of-order answer
+              }
+            })();
+          },
+          onIceCandidate: (candidate) => {
+            if (runtime.pc.remoteDescription) {
+              void runtime.pc.addIceCandidate(candidate).catch(() => {});
+            } else {
+              runtime.pendingCandidates.push(candidate);
+            }
+          },
+        });
+      }
+
       await createOfferForPeer(receiverId, runtime, false);
     },
     [cleanupPeer, createOfferForPeer, sendHostSignal],
@@ -468,31 +463,91 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
 
     const task = (async () => {
       setSignalingState('connecting');
+      setSignalingError(null);
+
+      unsubRoomRef.current?.();
+      unsubRoomRef.current = null;
+      unsubConnRef.current?.();
+      unsubConnRef.current = null;
+
+      peersRef.current.forEach((p) => {
+        p.unsubSignals?.();
+        p.dc?.close();
+        p.pc.close();
+      });
+      peersRef.current.clear();
+
+      if (dbRef.current && sessionRef.current) {
+        void closeHostRoom(dbRef.current, sessionRef.current.pairingCode);
+      }
+
       try {
-        const res = await fetch('/api/host/session', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            hostName: `${caps.osName} Studio`,
-            clientOrigin: window.location.origin,
-          }),
-        });
-        if (!res.ok) {
-          setSignalingState('disconnected');
+        const room = await createHostRoom(`${caps.osName} Studio`, window.location.origin);
+        if (unmountedRef.current) {
+          void closeHostRoom(room.db, room.code);
           return;
         }
-        const data = (await res.json()) as {
-          session?: HostSessionSnapshot;
-          hostToken?: string;
-        };
-        if (unmountedRef.current || !data.session || !data.hostToken) return;
-        hostTokenRef.current = data.hostToken;
-        sessionRef.current = data.session;
-        setSession(data.session);
+
+        dbRef.current = room.db;
+        sessionRef.current = room.snapshot;
+        setSession(room.snapshot);
         setReceivers([]);
         setSignalingState('connected');
-      } catch {
-        if (!unmountedRef.current) setSignalingState('disconnected');
+        setSignalingError(null);
+
+        unsubConnRef.current = subscribeConnectionState(room.db, (connected) => {
+          if (unmountedRef.current) return;
+          setSignalingState(connected ? 'connected' : 'disconnected');
+          if (!connected) {
+            setSignalingError('Connection lost — auto-reconnecting to Firebase…');
+          } else {
+            setSignalingError(null);
+          }
+        });
+
+        unsubRoomRef.current = subscribeHostRoom(room.db, room.code, {
+          onReceiversSnapshot: (incoming) => {
+            if (unmountedRef.current) return;
+            const incomingIds = new Set(incoming.map((r) => r.receiverId));
+            // Cleanup peers that left
+            for (const existingId of Array.from(peersRef.current.keys())) {
+              if (!incomingIds.has(existingId)) {
+                cleanupPeer(existingId);
+              }
+            }
+            setReceivers((prev) => {
+              const prevMap = new Map(prev.map((r) => [r.receiverId, r]));
+              return incoming.map((info) => {
+                const existing = prevMap.get(info.receiverId);
+                if (existing) {
+                  return { ...existing, ...info };
+                }
+                return {
+                  ...info,
+                  volume: 1,
+                  muted: false,
+                  syncOffsetMs: 0,
+                  telemetry: { ...DEFAULT_TELEMETRY },
+                  adaptiveMultiplier: 1,
+                  clockOffsetMs: null,
+                };
+              });
+            });
+          },
+          onError: (err) => {
+            if (unmountedRef.current) return;
+            setSignalingState('disconnected');
+            setSignalingError(err.message);
+          },
+        });
+      } catch (err) {
+        if (!unmountedRef.current) {
+          const mapped = mapFirebaseError(err, 'code-generation-failed');
+          setSession(null);
+          sessionRef.current = null;
+          setSignalingState('disconnected');
+          setSignalingError(mapped.message);
+        }
       } finally {
         bootstrapPromiseRef.current = null;
       }
@@ -500,103 +555,12 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
 
     bootstrapPromiseRef.current = task;
     return task;
-  }, [caps.osName]);
-
-  const pollEvents = useCallback(async () => {
-    const s = sessionRef.current;
-    const t = hostTokenRef.current;
-    if (unmountedRef.current || pollInFlightRef.current || !s || !t) return;
-
-    pollInFlightRef.current = true;
-    try {
-      const res = await fetch('/api/host/poll', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: s.sessionId, hostToken: t }),
-      });
-
-      if (res.status === 401) {
-        hostTokenRef.current = '';
-        sessionRef.current = null;
-        await bootstrapSession();
-        return;
-      }
-
-      if (!res.ok) {
-        if (!unmountedRef.current) setSignalingState('disconnected');
-        return;
-      }
-
-      const data = (await res.json()) as { events?: ServerToClientMessage[] };
-      if (unmountedRef.current) return;
-      setSignalingState('connected');
-
-      for (const msg of data.events || []) {
-        if (msg.type === 'host:receiver-request') {
-          setReceivers((prev) => {
-            if (prev.some((r) => r.receiverId === msg.receiver.receiverId)) return prev;
-            return [
-              ...prev,
-              {
-                ...msg.receiver,
-                volume: 1,
-                muted: false,
-                syncOffsetMs: 0,
-                telemetry: { ...DEFAULT_TELEMETRY },
-                adaptiveMultiplier: 1,
-                clockOffsetMs: null,
-              },
-            ];
-          });
-        } else if (msg.type === 'host:receiver-left') {
-          cleanupPeer(msg.receiverId);
-          setReceivers((prev) => prev.filter((r) => r.receiverId !== msg.receiverId));
-        } else if (msg.type === 'signal:relay') {
-          const runtime = peersRef.current.get(msg.fromId);
-          if (!runtime) continue;
-          if (msg.payload.kind === 'answer' && msg.payload.sdp) {
-            await runtime.pc.setRemoteDescription(msg.payload.sdp);
-            const queued = runtime.pendingCandidates.splice(0, runtime.pendingCandidates.length);
-            for (const cand of queued) {
-              try {
-                await runtime.pc.addIceCandidate(cand);
-              } catch {
-                // ignore stale candidate
-              }
-            }
-          } else if (msg.payload.kind === 'ice-candidate' && msg.payload.candidate) {
-            if (runtime.pc.remoteDescription) {
-              try {
-                await runtime.pc.addIceCandidate(msg.payload.candidate);
-              } catch {
-                // ignore stale candidate
-              }
-            } else {
-              runtime.pendingCandidates.push(msg.payload.candidate);
-            }
-          }
-        }
-      }
-    } catch {
-      if (!unmountedRef.current) setSignalingState('disconnected');
-    } finally {
-      pollInFlightRef.current = false;
-    }
-  }, [bootstrapSession, cleanupPeer]);
+  }, [caps.osName, cleanupPeer]);
 
   useEffect(() => {
     unmountedRef.current = false;
     void bootstrapSession();
-    pollTimerRef.current = window.setInterval(() => {
-      void pollEvents();
-    }, 750);
-    return () => {
-      if (pollTimerRef.current !== null) {
-        window.clearInterval(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
-    };
-  }, [bootstrapSession, pollEvents]);
+  }, [bootstrapSession]);
 
   useEffect(() => {
     const timer = window.setInterval(async () => {
@@ -714,55 +678,22 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
   }, [pushTrackToAllPeers, sendStreamStatus]);
 
   const regenerateCode = useCallback(() => {
-    const currentSession = sessionRef.current;
-    const currentToken = hostTokenRef.current;
-    if (!currentSession || !currentToken) {
-      void bootstrapSession();
-      return;
-    }
-
-    fetch('/api/host/regenerate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        sessionId: currentSession.sessionId,
-        hostToken: currentToken,
-        clientOrigin: window.location.origin,
-      }),
-    })
-      .then(async (res) => {
-        if (res.status === 401) {
-          hostTokenRef.current = '';
-          sessionRef.current = null;
-          await bootstrapSession();
-          return;
-        }
-        if (!res.ok) throw new Error('HTTP regenerate failed');
-        const data = (await res.json()) as { session?: HostSessionSnapshot };
-        if (data.session && !unmountedRef.current) {
-          sessionRef.current = data.session;
-          setSession(data.session);
-          setSignalingState('connected');
-        }
-      })
-      .catch(() => {
-        if (!unmountedRef.current) setSignalingState('disconnected');
-      });
+    void bootstrapSession();
   }, [bootstrapSession]);
 
   const handleRetryConnection = useCallback(() => {
-    if (!sessionRef.current) {
-      void bootstrapSession();
-    } else {
-      void pollEvents();
-    }
-  }, [bootstrapSession, pollEvents]);
+    void bootstrapSession();
+  }, [bootstrapSession]);
 
   const approveReceiver = useCallback(
     async (receiverId: string) => {
-      const ok = await sendHostAction('approve', { receiverId });
-      if (!ok) {
-        setStreamError('Could not approve device right now. Try again.');
+      const db = dbRef.current;
+      const s = sessionRef.current;
+      if (!db || !s) return;
+      try {
+        await setReceiverStatus(db, s.pairingCode, receiverId, 'approved');
+      } catch (err) {
+        setStreamError(mapFirebaseError(err, 'permission-denied').message);
         return;
       }
       setReceivers((prev) =>
@@ -774,24 +705,29 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
       );
       await establishPeerForReceiver(receiverId);
     },
-    [establishPeerForReceiver, sendHostAction],
+    [establishPeerForReceiver],
   );
 
-  const declineReceiver = useCallback(
-    (receiverId: string) => {
-      void sendHostAction('decline', { receiverId });
-      setReceivers((prev) => prev.filter((r) => r.receiverId !== receiverId));
-    },
-    [sendHostAction],
-  );
+  const declineReceiver = useCallback((receiverId: string) => {
+    if (dbRef.current && sessionRef.current) {
+      void setReceiverStatus(dbRef.current, sessionRef.current.pairingCode, receiverId, 'declined').catch(
+        () => {},
+      );
+    }
+    setReceivers((prev) => prev.filter((r) => r.receiverId !== receiverId));
+  }, []);
 
   const kickReceiver = useCallback(
     (receiverId: string) => {
-      void sendHostAction('kick', { receiverId });
+      if (dbRef.current && sessionRef.current) {
+        void setReceiverStatus(dbRef.current, sessionRef.current.pairingCode, receiverId, 'kicked').catch(
+          () => {},
+        );
+      }
       cleanupPeer(receiverId);
       setReceivers((prev) => prev.filter((r) => r.receiverId !== receiverId));
     },
-    [cleanupPeer, sendHostAction],
+    [cleanupPeer],
   );
 
   const updateReceiverControl = useCallback(
@@ -1280,28 +1216,34 @@ export function HostDashboard({ onSwitchToReceiver }: HostDashboardProps) {
                           </div>
                         </>
                       ) : (
-                        <div className="flex-1 rounded-2xl border-2 border-[#111111] bg-[#FAF9F5] p-6 flex flex-col items-center justify-center text-center gap-3">
-                          <p className="text-sm font-bold text-[#111111]">
+                        <div className="flex-1 rounded-2xl border-2 border-[#111111] bg-[#FAF9F5] p-5 flex flex-col items-center justify-center text-center gap-3">
+                          <p className="text-sm font-extrabold text-[#111111]">
                             {signalingState === 'disconnected'
-                              ? 'Could not reach server'
+                              ? 'Code generation failed'
                               : 'Generating 6-digit code…'}
                           </p>
+                          {signalingError && (
+                            <p className="text-xs font-medium text-[#111111]/80 bg-[#FF4F87]/20 border-2 border-[#111111] rounded-xl px-3 py-2 leading-relaxed">
+                              {signalingError}
+                            </p>
+                          )}
                           {signalingState === 'disconnected' && (
                             <button
                               type="button"
                               onClick={handleRetryConnection}
-                              className="nb-btn min-h-[38px] px-4 py-1.5 bg-[#FFD426] text-[#111111] text-xs font-bold"
+                              className="nb-btn min-h-[38px] px-4 py-1.5 bg-[#FFD426] text-[#111111] text-xs font-bold inline-flex items-center gap-1.5"
                             >
+                              <RefreshCw className="w-3.5 h-3.5" />
                               Retry
                             </button>
                           )}
                         </div>
                       )}
 
-                      {session && signalingState === 'disconnected' && (
+                      {session && (signalingState === 'disconnected' || signalingError) && (
                         <div className="p-3 rounded-xl bg-[#FFE48C] border-2 border-[#111111] flex items-center justify-between gap-2">
                           <span className="text-xs font-bold text-[#111111]">
-                            Connection interrupted — retrying
+                            {signalingError || 'Connection lost — auto-reconnecting…'}
                           </span>
                           <button
                             type="button"

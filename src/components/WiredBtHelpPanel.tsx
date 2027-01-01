@@ -10,6 +10,9 @@ import {
   Wifi,
 } from 'lucide-react';
 import { detectDeviceCapabilities } from '../audio/capabilities';
+import { getFirebaseEnvStatus } from '../signaling/firebaseClient';
+import { testFirebaseConnectivity } from '../signaling/firebaseSignaling';
+import { getClientIceConfig } from '../signaling/iceConfig';
 
 interface DiagnosticCheck {
   label: string;
@@ -19,11 +22,17 @@ interface DiagnosticCheck {
 
 export function WiredBtHelpPanel() {
   const [caps] = useState(() => detectDeviceCapabilities());
+  const [fbStatus] = useState(() => getFirebaseEnvStatus());
+  const [iceInfo] = useState(() => getClientIceConfig());
   const [serverCheck, setServerCheck] = useState<{
     status: 'idle' | 'checking' | 'ok' | 'error';
     latencyMs: number | null;
     detail: string;
-  }>({ status: 'idle', latencyMs: null, detail: 'Tap Test Connection to verify this device can reach SoundLink.' });
+  }>({
+    status: 'idle',
+    latencyMs: null,
+    detail: 'Tap Test Connection to verify Firebase Realtime Database connectivity.',
+  });
 
   const [usbCheckMsg, setUsbCheckMsg] = useState<{
     tone: 'warn' | 'info' | 'ok';
@@ -47,31 +56,13 @@ export function WiredBtHelpPanel() {
         : 'Offline';
 
   const runServerTest = async () => {
-    setServerCheck({ status: 'checking', latencyMs: null, detail: 'Checking server connection…' });
-    const started = performance.now();
-    try {
-      const res = await fetch('/api/health', { cache: 'no-store' });
-      const ms = Math.round(performance.now() - started);
-      if (res.ok) {
-        setServerCheck({
-          status: 'ok',
-          latencyMs: ms,
-          detail: `Connected cleanly over HTTPS in ${ms} ms (no WebSocket needed).`,
-        });
-      } else {
-        setServerCheck({
-          status: 'error',
-          latencyMs: ms,
-          detail: `Server returned HTTP ${res.status}. Refresh this page or check internet.`,
-        });
-      }
-    } catch {
-      setServerCheck({
-        status: 'error',
-        latencyMs: null,
-        detail: 'Could not reach the SoundLink server. Check Wi-Fi, Hotspot, or mobile data.',
-      });
-    }
+    setServerCheck({ status: 'checking', latencyMs: null, detail: 'Checking Firebase connection…' });
+    const result = await testFirebaseConnectivity();
+    setServerCheck({
+      status: result.ok ? 'ok' : 'error',
+      latencyMs: result.latencyMs,
+      detail: result.detail,
+    });
   };
 
   const checkUsbCable = async () => {
@@ -124,10 +115,26 @@ export function WiredBtHelpPanel() {
   };
 
   const checks: DiagnosticCheck[] = [
-    { label: 'Device & Browser', value: `${caps.osName} · ${caps.browserName.replace('Google ', '').replace('Microsoft ', '')}`, ok: true },
-    { label: 'HTTPS Security', value: caps.isSecureContext ? 'Secure (OK)' : 'Not HTTPS (Blocked)', ok: caps.isSecureContext },
-    { label: 'Network Link', value: networkLabel, ok: navigator.onLine },
-    { label: 'WebRTC Audio', value: caps.hasWebRTC ? 'Supported' : 'Not Supported', ok: caps.hasWebRTC },
+    {
+      label: 'Firebase RTDB',
+      value: fbStatus.configured ? 'Configured' : `Missing ${fbStatus.missingVars.length} env`,
+      ok: fbStatus.configured,
+    },
+    {
+      label: 'HTTPS Security',
+      value: caps.isSecureContext ? 'Secure (OK)' : 'Not HTTPS (Blocked)',
+      ok: caps.isSecureContext,
+    },
+    {
+      label: 'STUN Servers',
+      value: `${iceInfo.stunCount} active`,
+      ok: iceInfo.stunCount > 0,
+    },
+    {
+      label: 'TURN Relay',
+      value: iceInfo.hasTurn ? 'Configured' : 'Same Wi-Fi only',
+      ok: iceInfo.hasTurn,
+    },
   ];
 
   return (
@@ -155,7 +162,7 @@ export function WiredBtHelpPanel() {
                   Connection Check
                 </h2>
                 <p className="text-xs font-medium text-[#111111]/60">
-                  SoundLink uses plain HTTPS + WebRTC (works even when WebSockets are blocked).
+                  Network: {networkLabel} · Firebase RTDB signaling + WebRTC P2P audio (works on Netlify static hosting).
                 </p>
               </div>
             </div>
@@ -201,6 +208,15 @@ export function WiredBtHelpPanel() {
             )}
             <span>{serverCheck.detail}</span>
           </div>
+
+          {!iceInfo.hasTurn && (
+            <div className="rounded-xl bg-[#FFE48C] border-2 border-[#111111] px-3.5 py-2.5 text-xs font-medium text-[#111111]">
+              <strong>Different Wi-Fi or 4G/5G?</strong> Free STUN works best on the same Wi-Fi or Hotspot. To stream across separate networks, add{' '}
+              <span className="font-mono font-bold">VITE_TURN_URL</span>,{' '}
+              <span className="font-mono font-bold">VITE_TURN_USERNAME</span>, and{' '}
+              <span className="font-mono font-bold">VITE_TURN_CREDENTIAL</span> in Netlify Environment variables and redeploy.
+            </div>
+          )}
         </section>
       </div>
 

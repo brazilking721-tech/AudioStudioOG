@@ -1,60 +1,79 @@
 # SoundLink — Multi-Device Wireless Audio Streaming
 
-SoundLink turns smartphones and compatible audio devices into wireless WebRTC audio receivers for your laptop or desktop computer.
+SoundLink turns smartphones and compatible devices into wireless WebRTC audio receivers for your laptop or desktop computer.
 
-## Architecture Overview
+## Architecture (Static-Host Ready for Netlify)
 
-- **Signaling & Pairing Server (`server.ts`)**: Express + WebSocket (`ws`) server on port `3000`. Issues expiring 6-digit pairing codes and cryptographic QR tokens, rate-limits pairing lookups, relays WebRTC SDP/ICE messages only after explicit host approval, and provides server clock-sync pings (`sync:ping` / `sync:pong`). Streamed audio is never sent through or stored on the server.
-- **Audio Processing Studio (`src/audio/audioStudio.ts`)**: Real Web Audio API capture & DSP pipeline (high-pass noise reduction, 5-band EQ, bass/treble shelves, volume boost with `DynamicsCompressorNode` clipping protection, master gain, and real `AnalyserNode` FFT visualization) outputting a stereo `MediaStream`.
-- **Multi-Peer WebRTC Engine (`src/audio/webrtcEngine.ts`)**: Establishes one `RTCPeerConnection` per connected receiver with Opus SDP tuning (`low-latency`, `balanced`, `high-quality`), adaptive bitrate via `RTCRtpSender.setParameters()`, real `getStats()` telemetry, and a `soundlink-control` DataChannel for per-device volume, mute, and manual sync delay trim. Abstracted via `AudioTransportAdapter` for future SFU scaling (LiveKit / mediasoup).
-- **Mobile Receiver (`src/components/MobileReceiver.tsx`)**: Dedicated touch-first receiver interface with QR/code pairing, autoplay audio unlock, real Web Audio `DelayNode` sync trim (0–500 ms), per-device volume, real live stats, and fullscreen mode.
+- **Firebase Realtime Database Signaling (`src/signaling/`)**: Replaces the old Node/Express signaling routes so the app works natively on static hosting like **Netlify** (`dist/`). Uses silent **Anonymous Authentication** (`firebase/auth`) + atomic `runTransaction` room claims to generate unique 6-digit pairing codes instantly, plus `.info/connected` live auto-reconnect monitoring. Streamed audio never passes through or gets stored in Firebase.
+- **Client-Side QR Codes (`src/components/QrCodePanel.tsx`)**: Generated directly in the browser with `qrcode` (`QRCode.toDataURL`) — no backend `/api/qr.png` endpoint required.
+- **Audio Processing Studio (`src/audio/audioStudio.ts`)**: Real Web Audio API capture & DSP pipeline (noise reduction, 5-band EQ, bass/treble shelves, volume boost with limiter, master gain, and FFT visualization) outputting a stereo `MediaStream`.
+- **Multi-Peer WebRTC Engine (`src/audio/webrtcEngine.ts`)**: Establishes one `RTCPeerConnection` per approved receiver with Opus SDP tuning, adaptive bitrate, real `getStats()` telemetry, and a `soundlink-control` DataChannel for per-device volume, mute, and manual sync delay offset.
+- **STUN & Optional TURN (`src/signaling/iceConfig.ts`)**: Includes free Google and Cloudflare STUN servers by default, plus optional `VITE_TURN_*` variables for streaming across different networks (e.g. Wi-Fi ↔ 4G/5G).
+- **Mobile Receiver (`src/components/MobileReceiver.tsx`)**: Touch-first receiver UI with 6-digit code & QR camera pairing, autoplay audio unlock, sync delay slider (0–500 ms), clear on-screen error cards, **Retry** buttons, and live auto-reconnect status.
 
-## Environment Variables
+## Firebase Realtime Database Setup (Required for Netlify)
 
-Configure these in `.env` (or your hosting environment):
+1. Go to the [Firebase Console](https://console.firebase.google.com/) and create a project (or open your existing one).
+2. **Enable Anonymous Sign-In**:
+   - Open **Build → Authentication → Sign-in method**.
+   - Click **Anonymous**, toggle **Enable**, and click **Save**.
+3. **Create Realtime Database**:
+   - Open **Build → Realtime Database → Create Database**.
+   - Choose a region near your users and start in **Locked mode**.
+   - Copy the Database URL (e.g. `https://YOUR-PROJECT-default-rtdb.firebaseio.com`).
+4. **Publish Security Rules**:
+   - In **Realtime Database → Rules**, paste the contents of `database.rules.json` from this repo and click **Publish**.
+   - Review and test the rules in the Firebase Rules Playground before wide public use.
+5. **Register a Web App**:
+   - Open **Project Settings (gear icon) → General → Your apps → Web (`</>`)**.
+   - Copy the `firebaseConfig` values into your `.env` (for local dev) or **Netlify Environment Variables**.
 
-| Variable | Description | Default |
+## Netlify Environment Variables
+
+In Netlify: **Site configuration → Environment variables → Add a variable** (set scope to *All* or *Builds*), then trigger **Deploys → Trigger deploy → Clear cache and deploy site** so Vite bakes the values into `dist/`.
+
+| Variable | Required | Description |
 | --- | --- | --- |
-| `PORT` | HTTP + WebSocket server port | `3000` |
-| `APP_URL` | Public HTTPS origin used when generating QR pairing links | Derived from request host |
-| `PAIRING_CODE_TTL_MS` | Expiration time for unused 6-digit pairing codes (ms) | `300000` (5 min) |
-| `STUN_URLS` | Comma-separated STUN server URLs | `stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302` |
-| `TURN_URL` | Optional TURN server URL for restrictive NATs/cellular networks | Unset |
-| `TURN_USERNAME` | Optional TURN username | Unset |
-| `TURN_CREDENTIAL` | Optional TURN credential | Unset |
+| `VITE_FIREBASE_API_KEY` | Yes | Firebase Web API key |
+| `VITE_FIREBASE_AUTH_DOMAIN` | Yes | e.g. `your-project.firebaseapp.com` |
+| `VITE_FIREBASE_DATABASE_URL` | Yes | Realtime Database URL (`https://...firebaseio.com` or `...firebasedatabase.app`) |
+| `VITE_FIREBASE_PROJECT_ID` | Yes | Firebase project ID |
+| `VITE_FIREBASE_STORAGE_BUCKET` | Optional | e.g. `your-project.appspot.com` |
+| `VITE_FIREBASE_MESSAGING_SENDER_ID` | Optional | Firebase messaging sender ID |
+| `VITE_FIREBASE_APP_ID` | Yes | Firebase Web app ID |
+| `VITE_STUN_URLS` | Optional | Comma-separated STUN URLs (defaults to Google + Cloudflare STUN) |
+| `VITE_TURN_URL` | Optional | TURN server URL (e.g. `turn:your-turn.example.com:3478`) for cross-network streaming |
+| `VITE_TURN_USERNAME` | Optional | TURN username |
+| `VITE_TURN_CREDENTIAL` | Optional | TURN credential |
+
+> Never commit real `.env` secrets to Git. See `.env.example` for the template.
+
+## Netlify Build Settings
+
+Configured automatically via `netlify.toml`:
+
+- **Build command**: `npm run build`
+- **Publish directory**: `dist`
+- **SPA redirect**: `/* → /index.html` (`200`)
 
 ## Run Locally
 
 ```bash
 npm install
+cp .env.example .env   # fill in your VITE_FIREBASE_* values
 npm run dev
 ```
 
-For production:
+Production build check:
 
 ```bash
+npm run lint
 npm run build
-npm start
 ```
 
-## Testing with 1 Laptop and 2 Smartphones
-
-1. Open the SoundLink app on your laptop (Chrome or Edge on desktop recommended for tab/system audio).
-2. Connect Phone A and Phone B to the **same Wi-Fi network** (or use the hosted HTTPS URL).
-3. On the laptop, open the **Pair** tab and scan the QR code with both phones (or enter the 6-digit code manually).
-4. On each phone, confirm its device name and tap **Request Audio Connection**.
-5. On the laptop, click **Approve** for both phones in the pairing banner.
-6. Choose an audio source:
-   - **Sync Pulse** — best first test to verify both phones receive sound and align timing.
-   - **Browser Tab** — share any movie, lecture, or music tab with “Share tab audio” checked.
-   - **System Audio** — supported directly in Windows Chrome/Edge (“Also share system audio”). On macOS, route audio through a virtual driver such as BlackHole and select **Audio Input**.
-   - **Local File** — stream any downloaded MP3, WAV, M4A, or WebM directly from disk.
-7. Press **Start Streaming**, then tap **Tap to Enable Audio** on both phones if prompted by mobile browser autoplay rules.
-8. Fine-tune either phone’s **Sync delay offset** (0–500 ms) slider on the laptop or phone to match playback timing.
-
-## Browser & Hardware Limitations
+## Browser & Hardware Notes
 
 - **iOS/Android browsers** cannot capture OS system audio; they operate as receivers.
-- **Web Bluetooth** cannot transmit A2DP/LE Audio streams directly from a browser. Pair Bluetooth speakers at the OS level on your laptop or connected phone.
-- **Wired USB Audio** requires a native companion driver (e.g., WASAPI Loopback on Windows, ScreenCaptureKit/BlackHole on macOS, PipeWire monitor on Linux). For Android wired testing, use `adb reverse tcp:3000 tcp:3000` or USB tethering.
-- **HTTPS** is required for WebRTC audio/mic APIs on non-localhost devices.
+- **Web Bluetooth** cannot stream A2DP/LE Audio directly from a browser. Pair Bluetooth speakers in your device's normal OS Bluetooth settings first, then open SoundLink.
+- **Phone-to-phone USB cables** only charge or transfer files. Connect both devices to the same Wi-Fi/Hotspot (or configure a TURN server for different networks) and use the 6-digit code.
+- **HTTPS** is required for WebRTC audio and camera QR scanning on non-localhost devices (Netlify provides HTTPS automatically).

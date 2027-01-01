@@ -48,7 +48,7 @@ export function QrCodePanel({
   onRegenerate,
   onRetry,
 }: QrCodePanelProps) {
-  const [qrMode, setQrMode] = useState<'server' | 'client' | 'failed'>('server');
+  const [qrMode, setQrMode] = useState<'client' | 'failed'>('client');
   const [clientQrDataUrl, setClientQrDataUrl] = useState('');
   const [qrRetryNonce, setQrRetryNonce] = useState(0);
   const [elapsedMs, setElapsedMs] = useState(0);
@@ -100,28 +100,16 @@ export function QrCodePanel({
     }
   }, [customUrl, session]);
 
-  const serverQrUrl = useMemo(() => {
-    if (!session || !effectiveOrigin) return '';
-    const params = new URLSearchParams({
-      pair: session.pairingCode,
-      t: session.pairingToken,
-      base: effectiveOrigin,
-      v: String(qrRetryNonce),
-    });
-    return `/api/qr.png?${params.toString()}`;
-  }, [effectiveOrigin, qrRetryNonce, session]);
-
   const remainingMs = session ? Math.max(0, (session.ttlMs ?? 600_000) - elapsedMs) : 0;
   const expired = Boolean(session && remainingMs <= 0);
 
   useEffect(() => {
-    setQrMode('server');
-    setClientQrDataUrl('');
-  }, [serverQrUrl]);
-
-  useEffect(() => {
-    if (qrMode !== 'client' || !effectiveUrl || expired) return;
+    if (!effectiveUrl || expired) {
+      setClientQrDataUrl('');
+      return;
+    }
     let cancelled = false;
+    setQrMode('client');
     QRCode.toDataURL(effectiveUrl, {
       width: 480,
       margin: 4,
@@ -137,7 +125,7 @@ export function QrCodePanel({
     return () => {
       cancelled = true;
     };
-  }, [effectiveUrl, expired, qrMode]);
+  }, [effectiveUrl, expired, qrRetryNonce]);
 
   const handleCopy = async (value: string, key: 'code' | 'link') => {
     if (await copySafely(value)) {
@@ -168,7 +156,7 @@ export function QrCodePanel({
     );
   }
 
-  const activeQrSrc = qrMode === 'server' ? serverQrUrl : clientQrDataUrl;
+  const activeQrSrc = clientQrDataUrl;
   const showPrivateWarning = Boolean(session.isPrivatePreview && !customUrl.trim());
 
   return (
@@ -193,7 +181,7 @@ export function QrCodePanel({
               type="button"
               onClick={() => {
                 setQrRetryNonce((n) => n + 1);
-                setQrMode('server');
+                setQrMode('client');
               }}
               className="nb-btn px-3 py-1.5 bg-[#FFD426] text-[#111111] text-xs font-bold inline-flex items-center gap-1"
             >
@@ -206,13 +194,7 @@ export function QrCodePanel({
             src={activeQrSrc}
             alt={`Scan to connect with code ${session.pairingCode}`}
             className="w-full h-full object-contain rounded-lg"
-            onError={() => {
-              if (qrMode === 'server') {
-                setQrMode('client');
-              } else {
-                setQrMode('failed');
-              }
-            }}
+            onError={() => setQrMode('failed')}
           />
         ) : (
           <p className="text-xs font-bold text-[#111111]">Loading QR…</p>
