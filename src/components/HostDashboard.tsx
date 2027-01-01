@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
+  Copy,
   FileAudio,
   Mic,
   MonitorSpeaker,
   Play,
   Radio,
+  RefreshCw,
   Square,
   Trash2,
   Volume2,
@@ -37,8 +39,10 @@ import {
 import { AudioStudioPanel } from './AudioStudioPanel';
 import { AudioVisualizer } from './AudioVisualizer';
 import { QrCodePanel } from './QrCodePanel';
+import { WiredBtHelpPanel } from './WiredBtHelpPanel';
 
-type NavTab = 'stream' | 'audio';
+type NavTab = 'stream' | 'audio' | 'help';
+type ConnectTab = 'code' | 'qr';
 
 interface ReceiverEntry extends ReceiverInfo {
   volume: number;
@@ -81,8 +85,11 @@ interface HostDashboardProps {
 export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
   const [caps] = useState(() => detectDeviceCapabilities());
   const [activeTab, setActiveTab] = useState<NavTab>('stream');
+  const [connectTab, setConnectTab] = useState<ConnectTab>('code');
   const [signalingState, setSignalingState] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
   const [session, setSession] = useState<HostSessionSnapshot | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [codeElapsedMs, setCodeElapsedMs] = useState(0);
 
   const [selectedSource, setSelectedSource] = useState<AudioSourceKind>(() =>
     caps.systemAudioLevel === 'supported'
@@ -104,7 +111,6 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
   const [receivers, setReceivers] = useState<ReceiverEntry[]>([]);
 
   const studioRef = useRef<AudioStudioEngine | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
   const hostTokenRef = useRef<string>('');
   const sessionRef = useRef<HostSessionSnapshot | null>(null);
   const peersRef = useRef<Map<string, PeerRuntime>>(new Map());
@@ -115,8 +121,8 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
   const settingsRef = useRef<StudioEqSettings>(DEFAULT_STUDIO_SETTINGS);
   const streamingRef = useRef(false);
   const receiversRef = useRef<ReceiverEntry[]>([]);
-  const reconnectTimerRef = useRef<number | null>(null);
-  const keepaliveTimerRef = useRef<number | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const pollInFlightRef = useRef(false);
   const bootstrapPromiseRef = useRef<Promise<void> | null>(null);
   const unmountedRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -148,16 +154,18 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
     engine.onSourceEnded = () => {
       setStreaming(false);
       setActiveSourceLabel('');
-      if (wsRef.current?.readyState === WebSocket.OPEN && sessionRef.current) {
-        wsRef.current.send(
-          JSON.stringify({
-            type: 'host:stream-status',
+      if (sessionRef.current && hostTokenRef.current) {
+        void fetch('/api/host/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
             sessionId: sessionRef.current.sessionId,
             hostToken: hostTokenRef.current,
+            action: 'stream-status',
             streaming: false,
             sourceLabel: 'None',
           }),
-        );
+        }).catch(() => {});
       }
       broadcastControlUpdate({ streaming: false });
     };
@@ -179,19 +187,26 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
 
     return () => {
       unmountedRef.current = true;
-      if (reconnectTimerRef.current !== null) window.clearTimeout(reconnectTimerRef.current);
-      if (keepaliveTimerRef.current !== null) window.clearInterval(keepaliveTimerRef.current);
+      if (pollTimerRef.current !== null) window.clearInterval(pollTimerRef.current);
       peersRef.current.forEach((p) => {
         p.dc?.close();
         p.pc.close();
       });
       peersRef.current.clear();
-      wsRef.current?.close();
-      wsRef.current = null;
       engine.dispose();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    setCodeElapsedMs(0);
+    if (!session) return;
+    const startedAt = performance.now();
+    const timer = window.setInterval(() => {
+      setCodeElapsedMs(performance.now() - startedAt);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [session?.sessionId, session?.pairingToken, session?.pairingCode]);
 
   useEffect(() => {
     studioRef.current?.applySettings(studioSettings);
@@ -212,22 +227,66 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [studioSettings]);
 
+  const sendHostAction = useCallback(
+    async (action: 'approve' | 'decline' | 'kick' | 'stream-status', extra: Record<string, unknown>) => {
+      const s = sessionRef.current;
+      const t = hostTokenRef.current;
+      if (!s || !t) return false;
+      try {
+        const res = await fetch('/api/host/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: s.sessionId,
+            hostToken: t,
+            action,
+            ...extra,
+          }),
+        });
+        return res.ok;
+      } catch {
+        return false;
+      }
+    },
+    [],
+  );
+
+  const sendHostSignal = useCallback(
+    async (
+      targetId: string,
+      payload: {
+        kind: 'offer' | 'answer' | 'ice-candidate';
+        sdp?: RTCSessionDescriptionInit | null;
+        candidate?: RTCIceCandidateInit;
+      },
+    ) => {
+      const s = sessionRef.current;
+      const t = hostTokenRef.current;
+      if (!s || !t) return;
+      try {
+        await fetch('/api/host/signal', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: s.sessionId,
+            hostToken: t,
+            targetId,
+            payload,
+          }),
+        });
+      } catch {
+        // ignore transient signal error
+      }
+    },
+    [],
+  );
+
   const sendStreamStatus = useCallback(
     (isStreaming: boolean, label: string) => {
-      if (wsRef.current?.readyState === WebSocket.OPEN && sessionRef.current && hostTokenRef.current) {
-        wsRef.current.send(
-          JSON.stringify({
-            type: 'host:stream-status',
-            sessionId: sessionRef.current.sessionId,
-            hostToken: hostTokenRef.current,
-            streaming: isStreaming,
-            sourceLabel: label,
-          }),
-        );
-      }
+      void sendHostAction('stream-status', { streaming: isStreaming, sourceLabel: label });
       broadcastControlUpdate({ streaming: isStreaming });
     },
-    [broadcastControlUpdate],
+    [broadcastControlUpdate, sendHostAction],
   );
 
   const cleanupPeer = useCallback((receiverId: string) => {
@@ -241,28 +300,18 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
 
   const createOfferForPeer = useCallback(
     async (receiverId: string, runtime: PeerRuntime, iceRestart = false) => {
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
       const offer = await runtime.pc.createOffer({ iceRestart });
       const tunedSdp = offer.sdp
         ? tuneOpusSdp(offer.sdp, settingsRef.current.qualityMode)
         : offer.sdp;
       await runtime.pc.setLocalDescription({ type: offer.type, sdp: tunedSdp });
-      ws.send(
-        JSON.stringify({
-          type: 'signal:relay',
-          targetId: receiverId,
-          payload: { kind: 'offer', sdp: runtime.pc.localDescription },
-        }),
-      );
+      await sendHostSignal(receiverId, { kind: 'offer', sdp: runtime.pc.localDescription });
     },
-    [],
+    [sendHostSignal],
   );
 
   const establishPeerForReceiver = useCallback(
     async (receiverId: string) => {
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
       cleanupPeer(receiverId);
 
       const pc = new RTCPeerConnection({ iceServers: iceConfigRef.current.iceServers });
@@ -289,14 +338,11 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
       peersRef.current.set(receiverId, runtime);
 
       pc.onicecandidate = (event) => {
-        if (event.candidate && ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'signal:relay',
-              targetId: receiverId,
-              payload: { kind: 'ice-candidate', candidate: event.candidate.toJSON() },
-            }),
-          );
+        if (event.candidate) {
+          void sendHostSignal(receiverId, {
+            kind: 'ice-candidate',
+            candidate: event.candidate.toJSON(),
+          });
         }
       };
 
@@ -383,13 +429,14 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
 
       await createOfferForPeer(receiverId, runtime, false);
     },
-    [cleanupPeer, createOfferForPeer],
+    [cleanupPeer, createOfferForPeer, sendHostSignal],
   );
 
   const bootstrapSession = useCallback((): Promise<void> => {
     if (bootstrapPromiseRef.current) return bootstrapPromiseRef.current;
 
     const task = (async () => {
+      setSignalingState('connecting');
       try {
         const res = await fetch('/api/host/session', {
           method: 'POST',
@@ -399,29 +446,22 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
             clientOrigin: window.location.origin,
           }),
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+          setSignalingState('disconnected');
+          return;
+        }
         const data = (await res.json()) as {
           session?: HostSessionSnapshot;
           hostToken?: string;
         };
-        if (unmountedRef.current || !data.session || !data.hostToken || sessionRef.current) return;
+        if (unmountedRef.current || !data.session || !data.hostToken) return;
         hostTokenRef.current = data.hostToken;
         sessionRef.current = data.session;
         setSession(data.session);
         setReceivers([]);
-
-        if (wsRef.current?.readyState === WebSocket.OPEN) {
-          wsRef.current.send(
-            JSON.stringify({
-              type: 'host:bind',
-              sessionId: data.session.sessionId,
-              hostToken: data.hostToken,
-              clientOrigin: window.location.origin,
-            }),
-          );
-        }
+        setSignalingState('connected');
       } catch {
-        // WebSocket fallback will create the session when it connects
+        if (!unmountedRef.current) setSignalingState('disconnected');
       } finally {
         bootstrapPromiseRef.current = null;
       }
@@ -431,104 +471,37 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
     return task;
   }, [caps.osName]);
 
-  const connectSignaling = useCallback(() => {
-    if (unmountedRef.current) return;
-    if (reconnectTimerRef.current !== null) {
-      window.clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
-    if (keepaliveTimerRef.current !== null) {
-      window.clearInterval(keepaliveTimerRef.current);
-      keepaliveTimerRef.current = null;
-    }
-    if (wsRef.current) {
-      const old = wsRef.current;
-      old.onclose = null;
-      old.onmessage = null;
-      old.onerror = null;
-      try {
-        old.close();
-      } catch {
-        // ignore
-      }
-      wsRef.current = null;
-    }
+  const pollEvents = useCallback(async () => {
+    const s = sessionRef.current;
+    const t = hostTokenRef.current;
+    if (unmountedRef.current || pollInFlightRef.current || !s || !t) return;
 
-    setSignalingState('connecting');
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-    wsRef.current = ws;
+    pollInFlightRef.current = true;
+    try {
+      const res = await fetch('/api/host/poll', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: s.sessionId, hostToken: t }),
+      });
 
-    const openTimeout = window.setTimeout(() => {
-      if (ws.readyState === WebSocket.CONNECTING && wsRef.current === ws) {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-      }
-    }, 5000);
-
-    ws.onopen = async () => {
-      window.clearTimeout(openTimeout);
-      if (wsRef.current !== ws || unmountedRef.current) return;
-      setSignalingState('connected');
-
-      if (!sessionRef.current && bootstrapPromiseRef.current) {
-        await bootstrapPromiseRef.current;
-      }
-      if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN || unmountedRef.current) return;
-
-      if (sessionRef.current && hostTokenRef.current) {
-        ws.send(
-          JSON.stringify({
-            type: 'host:bind',
-            sessionId: sessionRef.current.sessionId,
-            hostToken: hostTokenRef.current,
-            clientOrigin: window.location.origin,
-          }),
-        );
-      } else {
-        ws.send(
-          JSON.stringify({
-            type: 'host:create',
-            hostName: `${caps.osName} Studio`,
-            clientOrigin: window.location.origin,
-          }),
-        );
-      }
-
-      keepaliveTimerRef.current = window.setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'sync:ping', clientSentAt: Date.now() }));
-        }
-      }, 25_000);
-    };
-
-    ws.onmessage = async (event) => {
-      let msg: ServerToClientMessage;
-      try {
-        msg = JSON.parse(String(event.data)) as ServerToClientMessage;
-      } catch {
+      if (res.status === 401) {
+        hostTokenRef.current = '';
+        sessionRef.current = null;
+        await bootstrapSession();
         return;
       }
 
-      switch (msg.type) {
-        case 'host:created':
-          hostTokenRef.current = msg.hostToken;
-          sessionRef.current = msg.session;
-          setSession(msg.session);
-          setReceivers([]);
-          break;
-        case 'host:bound':
-          sessionRef.current = msg.session;
-          setSession(msg.session);
-          break;
-        case 'host:regenerated':
-          sessionRef.current = msg.session;
-          setSession(msg.session);
-          break;
-        case 'host:receiver-request':
+      if (!res.ok) {
+        if (!unmountedRef.current) setSignalingState('disconnected');
+        return;
+      }
+
+      const data = (await res.json()) as { events?: ServerToClientMessage[] };
+      if (unmountedRef.current) return;
+      setSignalingState('connected');
+
+      for (const msg of data.events || []) {
+        if (msg.type === 'host:receiver-request') {
           setReceivers((prev) => {
             if (prev.some((r) => r.receiverId === msg.receiver.receiverId)) return prev;
             return [
@@ -544,24 +517,12 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
               },
             ];
           });
-          break;
-        case 'host:receiver-approved':
-          setReceivers((prev) =>
-            prev.map((r) =>
-              r.receiverId === msg.receiverId
-                ? { ...r, approved: true, telemetry: { ...r.telemetry, connectionState: 'connecting' } }
-                : r,
-            ),
-          );
-          await establishPeerForReceiver(msg.receiverId);
-          break;
-        case 'host:receiver-left':
+        } else if (msg.type === 'host:receiver-left') {
           cleanupPeer(msg.receiverId);
           setReceivers((prev) => prev.filter((r) => r.receiverId !== msg.receiverId));
-          break;
-        case 'signal:relay': {
+        } else if (msg.type === 'signal:relay') {
           const runtime = peersRef.current.get(msg.fromId);
-          if (!runtime) return;
+          if (!runtime) continue;
           if (msg.payload.kind === 'answer' && msg.payload.sdp) {
             await runtime.pc.setRemoteDescription(msg.payload.sdp);
           } else if (msg.payload.kind === 'ice-candidate' && msg.payload.candidate) {
@@ -571,49 +532,28 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
               // ignore stale candidate
             }
           }
-          break;
         }
-        case 'error':
-          if (msg.code === 'SESSION_EXPIRED') {
-            hostTokenRef.current = '';
-            sessionRef.current = null;
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(
-                JSON.stringify({
-                  type: 'host:create',
-                  hostName: `${caps.osName} Studio`,
-                  clientOrigin: window.location.origin,
-                }),
-              );
-            }
-          } else {
-            setStreamError(msg.message);
-          }
-          break;
       }
-    };
-
-    ws.onerror = () => {
-      // onclose will handle automatic retry cleanly
-    };
-
-    ws.onclose = () => {
-      window.clearTimeout(openTimeout);
-      if (keepaliveTimerRef.current !== null) {
-        window.clearInterval(keepaliveTimerRef.current);
-        keepaliveTimerRef.current = null;
-      }
-      if (unmountedRef.current || wsRef.current !== ws) return;
-      setSignalingState('disconnected');
-      reconnectTimerRef.current = window.setTimeout(() => connectSignaling(), 1500);
-    };
-  }, [caps.osName, cleanupPeer, establishPeerForReceiver]);
+    } catch {
+      if (!unmountedRef.current) setSignalingState('disconnected');
+    } finally {
+      pollInFlightRef.current = false;
+    }
+  }, [bootstrapSession, cleanupPeer]);
 
   useEffect(() => {
     unmountedRef.current = false;
     void bootstrapSession();
-    connectSignaling();
-  }, [bootstrapSession, connectSignaling]);
+    pollTimerRef.current = window.setInterval(() => {
+      void pollEvents();
+    }, 750);
+    return () => {
+      if (pollTimerRef.current !== null) {
+        window.clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, [bootstrapSession, pollEvents]);
 
   useEffect(() => {
     const timer = window.setInterval(async () => {
@@ -735,7 +675,6 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
     const currentToken = hostTokenRef.current;
     if (!currentSession || !currentToken) {
       void bootstrapSession();
-      connectSignaling();
       return;
     }
 
@@ -760,72 +699,56 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
         if (data.session && !unmountedRef.current) {
           sessionRef.current = data.session;
           setSession(data.session);
+          setSignalingState('connected');
         }
       })
       .catch(() => {
-        if (wsRef.current?.readyState === WebSocket.OPEN && sessionRef.current && hostTokenRef.current) {
-          wsRef.current.send(
-            JSON.stringify({
-              type: 'host:regenerate',
-              sessionId: sessionRef.current.sessionId,
-              hostToken: hostTokenRef.current,
-              clientOrigin: window.location.origin,
-            }),
-          );
-        }
+        if (!unmountedRef.current) setSignalingState('disconnected');
       });
-  }, [bootstrapSession, connectSignaling]);
+  }, [bootstrapSession]);
 
   const handleRetryConnection = useCallback(() => {
     if (!sessionRef.current) {
       void bootstrapSession();
+    } else {
+      void pollEvents();
     }
-    connectSignaling();
-  }, [bootstrapSession, connectSignaling]);
+  }, [bootstrapSession, pollEvents]);
 
-  const approveReceiver = useCallback((receiverId: string) => {
-    if (wsRef.current?.readyState === WebSocket.OPEN && sessionRef.current && hostTokenRef.current) {
-      wsRef.current.send(
-        JSON.stringify({
-          type: 'host:approve',
-          sessionId: sessionRef.current.sessionId,
-          hostToken: hostTokenRef.current,
-          receiverId,
-        }),
+  const approveReceiver = useCallback(
+    async (receiverId: string) => {
+      const ok = await sendHostAction('approve', { receiverId });
+      if (!ok) {
+        setStreamError('Could not approve device right now. Try again.');
+        return;
+      }
+      setReceivers((prev) =>
+        prev.map((r) =>
+          r.receiverId === receiverId
+            ? { ...r, approved: true, telemetry: { ...r.telemetry, connectionState: 'connecting' } }
+            : r,
+        ),
       );
-    }
-  }, []);
+      await establishPeerForReceiver(receiverId);
+    },
+    [establishPeerForReceiver, sendHostAction],
+  );
 
-  const declineReceiver = useCallback((receiverId: string) => {
-    if (wsRef.current?.readyState === WebSocket.OPEN && sessionRef.current && hostTokenRef.current) {
-      wsRef.current.send(
-        JSON.stringify({
-          type: 'host:decline',
-          sessionId: sessionRef.current.sessionId,
-          hostToken: hostTokenRef.current,
-          receiverId,
-        }),
-      );
+  const declineReceiver = useCallback(
+    (receiverId: string) => {
+      void sendHostAction('decline', { receiverId });
       setReceivers((prev) => prev.filter((r) => r.receiverId !== receiverId));
-    }
-  }, []);
+    },
+    [sendHostAction],
+  );
 
   const kickReceiver = useCallback(
     (receiverId: string) => {
-      if (wsRef.current?.readyState === WebSocket.OPEN && sessionRef.current && hostTokenRef.current) {
-        wsRef.current.send(
-          JSON.stringify({
-            type: 'host:kick',
-            sessionId: sessionRef.current.sessionId,
-            hostToken: hostTokenRef.current,
-            receiverId,
-          }),
-        );
-      }
+      void sendHostAction('kick', { receiverId });
       cleanupPeer(receiverId);
       setReceivers((prev) => prev.filter((r) => r.receiverId !== receiverId));
     },
-    [cleanupPeer],
+    [cleanupPeer, sendHostAction],
   );
 
   const updateReceiverControl = useCallback(
@@ -860,16 +783,24 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
   const pendingReceivers = receivers.filter((r) => !r.approved);
   const approvedReceivers = receivers.filter((r) => r.approved);
 
-  const sourceOptions: { id: AudioSourceKind; label: string; icon: typeof MonitorSpeaker }[] = [
-    { id: 'system', label: 'Computer Audio', icon: MonitorSpeaker },
-    { id: 'tab', label: 'Browser Tab', icon: Radio },
-    { id: 'file', label: 'Audio File', icon: FileAudio },
-    { id: 'input', label: 'Mic / Cable', icon: Mic },
-    { id: 'tone', label: 'Test Sound', icon: Waves },
+  const sourceOptions: {
+    id: AudioSourceKind;
+    label: string;
+    subtitle: string;
+    color: string;
+    icon: typeof MonitorSpeaker;
+  }[] = [
+    { id: 'system', label: 'Computer Audio', subtitle: 'Full sound', color: '#26D052', icon: MonitorSpeaker },
+    { id: 'tab', label: 'Browser Tab', subtitle: 'One tab', color: '#8C6BFF', icon: Radio },
+    { id: 'file', label: 'Audio File', subtitle: 'MP3 / MP4', color: '#FF4F87', icon: FileAudio },
+    { id: 'input', label: 'Mic / Cable', subtitle: 'Live input', color: '#FFE48C', icon: Mic },
+    { id: 'tone', label: 'Test Sound', subtitle: 'Sync tone', color: '#B6E623', icon: Waves },
   ];
 
+  const deviceTileColors = ['#26D052', '#8C6BFF', '#FF4F87', '#FFD426', '#B6E623', '#FFE48C'];
+
   return (
-    <div className="min-h-screen bg-[#09090B] text-zinc-100 flex flex-col">
+    <div className="min-h-screen nb-backdrop text-[#111111] flex flex-col">
       <input
         ref={fileInputRef}
         type="file"
@@ -881,20 +812,20 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
         }}
       />
 
-      {/* Calm, simple 3-zone header */}
-      <header className="sticky top-0 z-30 h-16 px-4 sm:px-8 flex items-center justify-between gap-6 border-b border-white/[0.08] bg-[#09090B]/85 backdrop-blur-md">
-        <span className="font-display font-semibold text-lg tracking-tight text-zinc-50 whitespace-nowrap shrink-0">
+      {/* Crisp 3-zone Neo-Brutalist top bar */}
+      <header className="sticky top-0 z-30 h-16 px-4 sm:px-8 flex items-center justify-between gap-6 border-b-[2.5px] border-[#111111] bg-[#FAF9F5]">
+        <span className="font-display font-extrabold text-xl tracking-tight text-[#111111] whitespace-nowrap shrink-0">
           SoundLink
         </span>
 
-        <nav className="flex items-center gap-6 text-sm font-medium">
+        <nav className="flex items-center gap-6 text-sm font-bold">
           <button
             type="button"
             onClick={() => setActiveTab('stream')}
-            className={`py-1 whitespace-nowrap shrink-0 border-b transition-colors ${
+            className={`py-1 whitespace-nowrap shrink-0 border-b-[3px] transition-colors ${
               activeTab === 'stream'
-                ? 'text-zinc-50 border-lime-400'
-                : 'text-zinc-400 border-transparent hover:text-zinc-100'
+                ? 'text-[#111111] border-[#111111]'
+                : 'text-[#111111]/55 border-transparent hover:text-[#111111]'
             }`}
           >
             Stream
@@ -902,20 +833,24 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
           <button
             type="button"
             onClick={() => setActiveTab('audio')}
-            className={`py-1 whitespace-nowrap shrink-0 border-b transition-colors ${
+            className={`py-1 whitespace-nowrap shrink-0 border-b-[3px] transition-colors ${
               activeTab === 'audio'
-                ? 'text-zinc-50 border-lime-400'
-                : 'text-zinc-400 border-transparent hover:text-zinc-100'
+                ? 'text-[#111111] border-[#111111]'
+                : 'text-[#111111]/55 border-transparent hover:text-[#111111]'
             }`}
           >
             Audio
           </button>
           <button
             type="button"
-            onClick={() => onOpenReceiverPreview('', '')}
-            className="py-1 whitespace-nowrap shrink-0 border-b border-transparent text-zinc-400 hover:text-lime-300 transition-colors"
+            onClick={() => setActiveTab('help')}
+            className={`py-1 whitespace-nowrap shrink-0 border-b-[3px] transition-colors ${
+              activeTab === 'help'
+                ? 'text-[#111111] border-[#111111]'
+                : 'text-[#111111]/55 border-transparent hover:text-[#111111]'
+            }`}
           >
-            Scan QR
+            Wired &amp; BT
           </button>
         </nav>
 
@@ -924,7 +859,7 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
             <button
               type="button"
               onClick={() => void stopStreaming()}
-              className="min-h-[40px] px-4 py-2 rounded-lg bg-zinc-100 text-zinc-950 text-xs sm:text-sm font-semibold hover:bg-white transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+              className="nb-btn min-h-[40px] px-4 py-2 bg-[#FF4F87] text-[#111111] text-xs sm:text-sm font-bold inline-flex items-center gap-2 whitespace-nowrap shrink-0"
             >
               <Square className="w-3.5 h-3.5 fill-current" />
               Stop
@@ -933,7 +868,7 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
             <button
               type="button"
               onClick={() => void startStreaming()}
-              className="min-h-[40px] px-4 py-2 rounded-lg bg-lime-400 text-zinc-950 text-xs sm:text-sm font-semibold hover:bg-lime-300 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+              className="nb-btn min-h-[40px] px-4 py-2 bg-[#FFD426] text-[#111111] text-xs sm:text-sm font-bold inline-flex items-center gap-2 whitespace-nowrap shrink-0"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
               Start Streaming
@@ -942,23 +877,39 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 py-6 space-y-6">
+      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 py-6 sm:py-8 space-y-7">
+        {/* Bold stacked neo-brutalist headline matching reference */}
+        {activeTab === 'stream' && (
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <h1 className="font-display font-extrabold text-4xl sm:text-5xl leading-[0.98] tracking-[-0.03em] text-[#111111]">
+              Play loud.
+              <br />
+              Stream anywhere.
+            </h1>
+            <p className="text-sm font-bold text-[#111111]/70">
+              {streaming
+                ? `Live · ${activeSourceLabel}`
+                : 'Pick a sound and enter the 6-digit code on your phone'}
+            </p>
+          </div>
+        )}
+
         {/* Incoming phone approval prompt */}
         {pendingReceivers.length > 0 && (
-          <section className="rounded-2xl border border-lime-400/40 bg-lime-400/[0.08] p-4 space-y-2">
+          <section className="nb-card bg-[#FFE48C] p-4 space-y-2">
             {pendingReceivers.map((req) => (
               <div
                 key={req.receiverId}
                 className="flex flex-wrap items-center justify-between gap-3"
               >
-                <p className="text-sm text-zinc-100">
-                  <strong className="font-semibold">{req.deviceName}</strong> wants to connect
+                <p className="text-sm font-bold text-[#111111]">
+                  {req.deviceName} wants to connect
                 </p>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
                     onClick={() => declineReceiver(req.receiverId)}
-                    className="min-h-[38px] px-3.5 py-1.5 rounded-lg border border-white/15 text-xs font-medium text-zinc-200 hover:bg-white/[0.08] inline-flex items-center gap-1"
+                    className="nb-btn min-h-[38px] px-3.5 py-1.5 bg-white text-[#111111] text-xs font-bold inline-flex items-center gap-1"
                   >
                     <X className="w-3.5 h-3.5" />
                     Decline
@@ -966,7 +917,7 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
                   <button
                     type="button"
                     onClick={() => approveReceiver(req.receiverId)}
-                    className="min-h-[38px] px-4 py-1.5 rounded-lg bg-lime-400 text-zinc-950 text-xs font-semibold hover:bg-lime-300 inline-flex items-center gap-1"
+                    className="nb-btn min-h-[38px] px-4 py-1.5 bg-[#26D052] text-[#111111] text-xs font-bold inline-flex items-center gap-1"
                   >
                     <Check className="w-3.5 h-3.5" />
                     Allow
@@ -978,252 +929,444 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
         )}
 
         {activeTab === 'stream' && (
-          <div className="space-y-6">
-            {/* Side-by-side above the fold: Sound + QR Code immediately visible */}
+          <div className="space-y-7">
+            {/* Side-by-side folder-tab cards above the fold */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-              {/* Step 1: Sound */}
-              <section className="lg:col-span-7 glass-panel rounded-2xl p-5 sm:p-6 flex flex-col justify-between gap-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h1 className="font-display text-lg sm:text-xl font-semibold text-zinc-50">
-                      1. Choose sound
-                    </h1>
-                    <p className="text-xs text-zinc-400 mt-0.5">
-                      {streaming
-                        ? `Playing: ${activeSourceLabel}`
-                        : 'Pick a source and press Start Streaming.'}
-                    </p>
+              {/* Step 1: Choose sound */}
+              <div className="lg:col-span-7 flex flex-col">
+                <span className="nb-folder-tab bg-[#26D052]" aria-hidden="true" />
+                <section className="nb-card p-5 sm:p-6 flex-1 flex flex-col justify-between gap-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="font-display text-xl font-extrabold tracking-tight text-[#111111]">
+                        1. Choose sound
+                      </h2>
+                      <p className="text-xs font-medium text-[#111111]/60 mt-0.5">
+                        {streaming
+                          ? `Streaming: ${activeSourceLabel}`
+                          : 'Tap a card below and press Start Streaming.'}
+                      </p>
+                    </div>
+                    <span
+                      className={`text-xs font-bold ${
+                        streaming ? 'text-[#178A35]' : 'text-[#111111]/50'
+                      }`}
+                    >
+                      {streaming ? 'Live' : 'Ready'}
+                    </span>
                   </div>
-                  <span className={`text-xs font-medium ${streaming ? 'text-lime-400' : 'text-zinc-500'}`}>
-                    {streaming ? 'Live' : 'Ready'}
-                  </span>
-                </div>
 
-                <div className="flex flex-wrap gap-2">
-                  {sourceOptions.map((opt) => {
-                    const Icon = opt.icon;
-                    const active = selectedSource === opt.id;
-                    return (
+                  {/* Signature colorful icon-tile grid (inspired by reference Collections cards) */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                    {sourceOptions.map((opt) => {
+                      const Icon = opt.icon;
+                      const active = selectedSource === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedSource(opt.id);
+                            setStreamError(null);
+                            if (opt.id === 'file') {
+                              fileInputRef.current?.click();
+                            } else if (streaming) {
+                              void startStreaming(opt.id);
+                            }
+                          }}
+                          className={`text-left p-3 rounded-2xl border-2 border-[#111111] transition-all flex flex-col justify-between gap-3 min-h-[104px] ${
+                            active
+                              ? 'bg-[#FFF9DB] shadow-[4px_4px_0_#111111] -translate-x-0.5 -translate-y-0.5'
+                              : 'bg-white shadow-[2px_2px_0_#111111] hover:shadow-[4px_4px_0_#111111] hover:-translate-x-0.5 hover:-translate-y-0.5'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2 w-full">
+                            <span
+                              className="nb-icon-tile w-10 h-10"
+                              style={{ backgroundColor: opt.color }}
+                            >
+                              <Icon className="w-5 h-5" strokeWidth={2.25} />
+                            </span>
+                            <span className="text-[11px] font-medium text-[#111111]/55">
+                              {active ? 'Selected' : opt.subtitle}
+                            </span>
+                          </div>
+                          <span className="font-display text-sm font-bold text-[#111111] leading-tight">
+                            {opt.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {selectedSource === 'input' && (
+                    <select
+                      aria-label="Audio input device"
+                      value={selectedInputId}
+                      onChange={(e) => setSelectedInputId(e.target.value)}
+                      className="h-10 rounded-xl bg-[#FAF9F5] border-2 border-[#111111] px-3 text-xs font-bold text-[#111111] w-full sm:w-auto"
+                    >
+                      {inputDevices.length === 0 ? (
+                        <option value="">Default microphone / input</option>
+                      ) : (
+                        inputDevices.map((dev, idx) => (
+                          <option key={dev.deviceId || idx} value={dev.deviceId}>
+                            {dev.label || `Audio Input ${idx + 1}`}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  )}
+
+                  {streamError && (
+                    <div className="p-3 rounded-xl bg-[#FF4F87]/20 border-2 border-[#111111] text-xs font-bold text-[#111111]">
+                      {streamError}
+                    </div>
+                  )}
+
+                  <AudioVisualizer
+                    analyser={studioRef.current?.getAnalyser() ?? null}
+                    active={streaming}
+                    height={94}
+                    barCount={44}
+                    idleLabel="Waves appear when streaming starts"
+                  />
+
+                  <div className="flex items-center gap-3 pt-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setStudioSettings((s) => ({ ...s, masterMuted: !s.masterMuted }))
+                      }
+                      className="min-h-[36px] inline-flex items-center gap-1.5 text-xs font-bold text-[#111111] shrink-0"
+                    >
+                      {studioSettings.masterMuted ? (
+                        <VolumeX className="w-4 h-4 text-[#111111]/45" />
+                      ) : (
+                        <Volume2 className="w-4 h-4 text-[#111111]" />
+                      )}
+                      Volume
+                    </button>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1.5}
+                      step={0.01}
+                      value={studioSettings.masterVolume}
+                      onChange={(e) =>
+                        setStudioSettings((s) => ({ ...s, masterVolume: Number(e.target.value) }))
+                      }
+                      aria-label="Master volume"
+                      className="soundlink-slider flex-1"
+                    />
+                    <span className="font-mono tabular-nums text-xs font-bold text-[#111111] w-11 text-right shrink-0">
+                      {studioSettings.masterMuted
+                        ? '0%'
+                        : `${Math.round(studioSettings.masterVolume * 100)}%`}
+                    </span>
+                  </div>
+                </section>
+              </div>
+
+              {/* Step 2: Connect phone — Simple 6-digit code FIRST, QR optional */}
+              <div className="lg:col-span-5 flex flex-col">
+                <span className="nb-folder-tab bg-[#8C6BFF]" aria-hidden="true" />
+                <section className="nb-card p-5 sm:p-6 flex-1 flex flex-col justify-between gap-4">
+                  <div className="space-y-3">
+                    <div>
+                      <h2 className="font-display text-xl font-extrabold tracking-tight text-[#111111]">
+                        2. Connect phone
+                      </h2>
+                      <p className="text-xs font-medium text-[#111111]/60 mt-0.5">
+                        {connectTab === 'code'
+                          ? 'Open this site on your phone and enter the 6-digit code.'
+                          : 'Scan with your phone camera or upload a screenshot.'}
+                      </p>
+                    </div>
+
+                    {/* Clean 2-way toggle: 6-Digit Code (default) vs QR Code */}
+                    <div className="grid grid-cols-2 gap-2">
                       <button
-                        key={opt.id}
                         type="button"
-                        onClick={() => {
-                          setSelectedSource(opt.id);
-                          setStreamError(null);
-                          if (opt.id === 'file') {
-                            fileInputRef.current?.click();
-                          } else if (streaming) {
-                            void startStreaming(opt.id);
-                          }
-                        }}
-                        className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-                          active
-                            ? 'bg-lime-400/12 border-lime-400/50 text-zinc-50'
-                            : 'bg-white/[0.02] border-white/[0.08] text-zinc-300 hover:bg-white/[0.06]'
+                        onClick={() => setConnectTab('code')}
+                        className={`nb-btn min-h-[38px] px-3 py-1.5 text-xs font-bold transition-colors ${
+                          connectTab === 'code'
+                            ? 'bg-[#FFD426] text-[#111111]'
+                            : 'bg-[#FAF9F5] text-[#111111]/70 hover:text-[#111111]'
                         }`}
                       >
-                        <Icon className={`w-3.5 h-3.5 ${active ? 'text-lime-400' : 'text-zinc-400'}`} />
-                        {opt.label}
+                        6-Digit Code
                       </button>
-                    );
-                  })}
-                </div>
-
-                {selectedSource === 'input' && (
-                  <select
-                    aria-label="Audio input device"
-                    value={selectedInputId}
-                    onChange={(e) => setSelectedInputId(e.target.value)}
-                    className="h-9 rounded-lg bg-[#141418] border border-white/12 px-3 text-xs text-zinc-100 w-full sm:w-auto"
-                  >
-                    {inputDevices.length === 0 ? (
-                      <option value="">Default microphone / input</option>
-                    ) : (
-                      inputDevices.map((dev, idx) => (
-                        <option key={dev.deviceId || idx} value={dev.deviceId}>
-                          {dev.label || `Audio Input ${idx + 1}`}
-                        </option>
-                      ))
-                    )}
-                  </select>
-                )}
-
-                {streamError && (
-                  <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-200">
-                    {streamError}
+                      <button
+                        type="button"
+                        onClick={() => setConnectTab('qr')}
+                        className={`nb-btn min-h-[38px] px-3 py-1.5 text-xs font-bold transition-colors ${
+                          connectTab === 'qr'
+                            ? 'bg-[#8C6BFF] text-[#111111]'
+                            : 'bg-[#FAF9F5] text-[#111111]/70 hover:text-[#111111]'
+                        }`}
+                      >
+                        QR Code
+                      </button>
+                    </div>
                   </div>
-                )}
 
-                <AudioVisualizer
-                  analyser={studioRef.current?.getAnalyser() ?? null}
-                  active={streaming}
-                  height={96}
-                  barCount={44}
-                  idleLabel="Waves appear when streaming starts"
-                />
+                  {connectTab === 'code' ? (
+                    <div className="flex-1 flex flex-col justify-between gap-4">
+                      {session ? (
+                        <>
+                          {(() => {
+                            const ttlMs = session.ttlMs ?? 600_000;
+                            const remSec = Math.max(0, Math.floor((ttlMs - codeElapsedMs) / 1000));
+                            const mins = Math.floor(remSec / 60);
+                            const secs = String(remSec % 60).padStart(2, '0');
+                            const formatted = `${session.pairingCode.slice(0, 3)} ${session.pairingCode.slice(3)}`;
 
-                <div className="flex items-center gap-3 border-t border-white/[0.06] pt-3">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setStudioSettings((s) => ({ ...s, masterMuted: !s.masterMuted }))
-                    }
-                    className="min-h-[34px] inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300 shrink-0"
-                  >
-                    {studioSettings.masterMuted ? (
-                      <VolumeX className="w-4 h-4 text-zinc-500" />
-                    ) : (
-                      <Volume2 className="w-4 h-4 text-lime-400" />
-                    )}
-                    Volume
-                  </button>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1.5}
-                    step={0.01}
-                    value={studioSettings.masterVolume}
-                    onChange={(e) =>
-                      setStudioSettings((s) => ({ ...s, masterVolume: Number(e.target.value) }))
-                    }
-                    aria-label="Master volume"
-                    className="soundlink-slider flex-1"
-                  />
-                  <span className="font-mono tabular-nums text-xs text-zinc-300 w-10 text-right shrink-0">
-                    {studioSettings.masterMuted
-                      ? '0%'
-                      : `${Math.round(studioSettings.masterVolume * 100)}%`}
-                  </span>
-                </div>
-              </section>
+                            return (
+                              <div className="space-y-3">
+                                <div className="rounded-2xl border-[2.5px] border-[#111111] bg-[#FFF9DB] shadow-[4px_4px_0_#111111] py-6 px-4 text-center space-y-2">
+                                  <p className="text-[11px] font-bold uppercase tracking-wider text-[#111111]/60">
+                                    Pairing Code
+                                  </p>
+                                  <p className="font-mono tabular-nums font-extrabold text-4xl sm:text-5xl tracking-[0.16em] text-[#111111] select-all">
+                                    {formatted}
+                                  </p>
+                                  <p className="text-xs font-mono tabular-nums font-bold text-[#111111]/65">
+                                    {remSec > 0 ? `Valid ${mins}:${secs}` : 'Expired — tap New'}
+                                  </p>
+                                </div>
 
-              {/* Step 2: Connect phone (ALWAYS visible above the fold!) */}
-              <section className="lg:col-span-5 glass-panel rounded-2xl p-5 sm:p-6 flex flex-col justify-between gap-4">
-                <div>
-                  <h2 className="font-display text-lg sm:text-xl font-semibold text-zinc-50">
-                    2. Connect phone
-                  </h2>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Scan QR or type the 6-digit code on your phone.
-                  </p>
-                </div>
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const raw = session.pairingCode;
+                                      const finish = () => {
+                                        setCopiedCode(true);
+                                        window.setTimeout(() => setCopiedCode(false), 1800);
+                                      };
+                                      if (navigator.clipboard?.writeText) {
+                                        navigator.clipboard.writeText(raw).then(finish).catch(finish);
+                                      } else {
+                                        const el = document.createElement('textarea');
+                                        el.value = raw;
+                                        el.style.position = 'fixed';
+                                        el.style.opacity = '0';
+                                        document.body.appendChild(el);
+                                        el.select();
+                                        try {
+                                          document.execCommand('copy');
+                                        } catch {
+                                          // ignore
+                                        }
+                                        document.body.removeChild(el);
+                                        finish();
+                                      }
+                                    }}
+                                    className="nb-btn flex-1 min-h-[40px] px-3 py-2 bg-[#26D052] text-[#111111] text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                                  >
+                                    {copiedCode ? (
+                                      <Check className="w-3.5 h-3.5" strokeWidth={2.5} />
+                                    ) : (
+                                      <Copy className="w-3.5 h-3.5" strokeWidth={2.5} />
+                                    )}
+                                    {copiedCode ? 'Copied!' : 'Copy code'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={regenerateCode}
+                                    className="nb-btn min-h-[40px] px-3.5 py-2 bg-white text-[#111111] text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                                  >
+                                    <RefreshCw className="w-3.5 h-3.5" strokeWidth={2.5} />
+                                    New
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })()}
 
-                <QrCodePanel
-                  session={session}
-                  signalingState={signalingState}
-                  onRegenerate={regenerateCode}
-                  onRetry={handleRetryConnection}
-                />
-              </section>
+                          <div className="space-y-2.5">
+                            <p className="text-xs font-medium text-[#111111]/70 text-center">
+                              Open this same website on your phone, type the 6 digits, and tap{' '}
+                              <span className="font-bold text-[#111111]">Go</span>.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => onOpenReceiverPreview(session.pairingCode, '')}
+                              className="nb-btn w-full min-h-[38px] px-3 py-1.5 bg-[#FAF9F5] text-[#111111] text-xs font-bold"
+                            >
+                              Open receiver view on this device
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="flex-1 rounded-2xl border-2 border-[#111111] bg-[#FAF9F5] p-6 flex flex-col items-center justify-center text-center gap-3">
+                          <p className="text-sm font-bold text-[#111111]">
+                            {signalingState === 'disconnected'
+                              ? 'Could not reach server'
+                              : 'Generating 6-digit code…'}
+                          </p>
+                          {signalingState === 'disconnected' && (
+                            <button
+                              type="button"
+                              onClick={handleRetryConnection}
+                              className="nb-btn min-h-[38px] px-4 py-1.5 bg-[#FFD426] text-[#111111] text-xs font-bold"
+                            >
+                              Retry
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {session && signalingState === 'disconnected' && (
+                        <div className="p-3 rounded-xl bg-[#FFE48C] border-2 border-[#111111] flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-[#111111]">
+                            Connection interrupted — retrying
+                          </span>
+                          <button
+                            type="button"
+                            onClick={handleRetryConnection}
+                            className="nb-btn min-h-[32px] px-3 py-1 bg-white text-[#111111] text-xs font-bold shrink-0"
+                          >
+                            Retry
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <QrCodePanel
+                      session={session}
+                      signalingState={signalingState}
+                      onRegenerate={regenerateCode}
+                      onRetry={handleRetryConnection}
+                    />
+                  )}
+                </section>
+              </div>
             </div>
 
             {/* Step 3: Connected devices */}
-            <section className="glass-panel rounded-2xl p-6 space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="font-display text-xl font-semibold text-zinc-50">
-                  3. Connected devices
-                </h2>
-                <span className="text-xs text-zinc-500 font-mono tabular-nums">
-                  {approvedReceivers.length} connected
-                </span>
-              </div>
+            <div>
+              <span className="nb-folder-tab bg-[#B6E623]" aria-hidden="true" />
+              <section className="nb-card p-5 sm:p-6 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-display text-xl font-extrabold tracking-tight text-[#111111]">
+                    3. Connected devices
+                  </h2>
+                  <span className="text-xs font-mono tabular-nums font-bold text-[#111111]/60">
+                    {approvedReceivers.length} connected
+                  </span>
+                </div>
 
-              {approvedReceivers.length === 0 ? (
-                <p className="py-6 text-center text-sm text-zinc-500">
-                  No phones connected yet. Scan the QR code above to add one or more devices.
-                </p>
-              ) : (
-                <div className="divide-y divide-white/[0.06]">
-                  {approvedReceivers.map((rec) => {
-                    const isConn = rec.telemetry.connectionState === 'connected';
-                    return (
-                      <div key={rec.receiverId} className="py-4 first:pt-1 last:pb-1 space-y-3">
-                        <div className="flex items-center justify-between gap-3">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span className="text-sm font-medium text-zinc-100 truncate">
-                              {rec.deviceName}
-                            </span>
-                            <span className={`text-xs ${isConn ? 'text-lime-400' : 'text-amber-300'}`}>
-                              {isConn ? 'Connected' : 'Connecting…'}
-                            </span>
-                            {isConn && rec.telemetry.rttMs !== null && (
-                              <span className="text-xs font-mono tabular-nums text-zinc-500">
-                                {rec.telemetry.rttMs} ms
+                {approvedReceivers.length === 0 ? (
+                  <p className="py-6 text-center text-sm font-medium text-[#111111]/55">
+                    No phones connected yet. Enter the 6-digit code (or scan the QR) above to add one or more devices.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {approvedReceivers.map((rec, idx) => {
+                      const isConn = rec.telemetry.connectionState === 'connected';
+                      const tileColor = deviceTileColors[idx % deviceTileColors.length];
+                      return (
+                        <div
+                          key={rec.receiverId}
+                          className="rounded-2xl border-2 border-[#111111] bg-[#FAF9F5] p-4 space-y-3"
+                        >
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="flex items-center gap-3 min-w-0">
+                              <span
+                                className="nb-icon-tile w-10 h-10"
+                                style={{ backgroundColor: tileColor }}
+                              >
+                                <MonitorSpeaker className="w-5 h-5" strokeWidth={2.25} />
                               </span>
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => kickReceiver(rec.receiverId)}
-                            className="min-h-[34px] px-2.5 py-1 rounded-lg border border-white/10 text-xs text-zinc-400 hover:text-red-200 hover:border-red-500/40 inline-flex items-center gap-1 shrink-0"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            Remove
-                          </button>
-                        </div>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                          <div className="flex items-center gap-3">
+                              <div className="min-w-0">
+                                <p className="font-display text-sm font-bold text-[#111111] truncate">
+                                  {rec.deviceName}
+                                </p>
+                                <p className="text-xs font-medium text-[#111111]/60">
+                                  {isConn ? 'Connected' : 'Connecting…'}
+                                  {isConn && rec.telemetry.rttMs !== null
+                                    ? ` · ${rec.telemetry.rttMs} ms`
+                                    : ''}
+                                </p>
+                              </div>
+                            </div>
                             <button
                               type="button"
-                              onClick={() =>
-                                updateReceiverControl(rec.receiverId, { muted: !rec.muted })
-                              }
-                              className="text-xs text-zinc-400 hover:text-zinc-100 w-14 shrink-0 text-left inline-flex items-center gap-1"
+                              onClick={() => kickReceiver(rec.receiverId)}
+                              className="nb-btn min-h-[34px] px-2.5 py-1 bg-white text-[#111111] hover:bg-[#FF4F87] text-xs font-bold inline-flex items-center gap-1 shrink-0"
                             >
-                              {rec.muted ? (
-                                <VolumeX className="w-3.5 h-3.5" />
-                              ) : (
-                                <Volume2 className="w-3.5 h-3.5 text-lime-400" />
-                              )}
-                              Vol
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Remove
                             </button>
-                            <input
-                              type="range"
-                              min={0}
-                              max={1.5}
-                              step={0.01}
-                              value={rec.volume}
-                              onChange={(e) =>
-                                updateReceiverControl(rec.receiverId, {
-                                  volume: Number(e.target.value),
-                                })
-                              }
-                              aria-label={`${rec.deviceName} volume`}
-                              className="soundlink-slider flex-1"
-                            />
-                            <span className="font-mono tabular-nums text-xs text-zinc-400 w-10 text-right shrink-0">
-                              {rec.muted ? '0%' : `${Math.round(rec.volume * 100)}%`}
-                            </span>
                           </div>
 
-                          <div className="flex items-center gap-3">
-                            <span className="text-xs text-zinc-400 w-14 shrink-0">Timing</span>
-                            <input
-                              type="range"
-                              min={0}
-                              max={500}
-                              step={5}
-                              value={rec.syncOffsetMs}
-                              onChange={(e) =>
-                                updateReceiverControl(rec.receiverId, {
-                                  syncOffsetMs: Number(e.target.value),
-                                })
-                              }
-                              aria-label={`${rec.deviceName} timing delay`}
-                              className="soundlink-slider flex-1"
-                            />
-                            <span className="font-mono tabular-nums text-xs text-zinc-400 w-12 text-right shrink-0">
-                              {rec.syncOffsetMs} ms
-                            </span>
+                          <div className="space-y-2 pt-1">
+                            <div className="flex items-center gap-3">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateReceiverControl(rec.receiverId, { muted: !rec.muted })
+                                }
+                                className="text-xs font-bold text-[#111111] w-14 shrink-0 text-left inline-flex items-center gap-1"
+                              >
+                                {rec.muted ? (
+                                  <VolumeX className="w-3.5 h-3.5 text-[#111111]/45" />
+                                ) : (
+                                  <Volume2 className="w-3.5 h-3.5" />
+                                )}
+                                Vol
+                              </button>
+                              <input
+                                type="range"
+                                min={0}
+                                max={1.5}
+                                step={0.01}
+                                value={rec.volume}
+                                onChange={(e) =>
+                                  updateReceiverControl(rec.receiverId, {
+                                    volume: Number(e.target.value),
+                                  })
+                                }
+                                aria-label={`${rec.deviceName} volume`}
+                                className="soundlink-slider flex-1"
+                              />
+                              <span className="font-mono tabular-nums text-xs font-bold text-[#111111] w-10 text-right shrink-0">
+                                {rec.muted ? '0%' : `${Math.round(rec.volume * 100)}%`}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-3">
+                              <span className="text-xs font-bold text-[#111111]/70 w-14 shrink-0">
+                                Timing
+                              </span>
+                              <input
+                                type="range"
+                                min={0}
+                                max={500}
+                                step={5}
+                                value={rec.syncOffsetMs}
+                                onChange={(e) =>
+                                  updateReceiverControl(rec.receiverId, {
+                                    syncOffsetMs: Number(e.target.value),
+                                  })
+                                }
+                                aria-label={`${rec.deviceName} timing delay`}
+                                className="soundlink-slider flex-1"
+                              />
+                              <span className="font-mono tabular-nums text-xs font-bold text-[#111111] w-12 text-right shrink-0">
+                                {rec.syncOffsetMs} ms
+                              </span>
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            </div>
           </div>
         )}
 
@@ -1235,6 +1378,8 @@ export function HostDashboard({ onOpenReceiverPreview }: HostDashboardProps) {
             onChange={setStudioSettings}
           />
         )}
+
+        {activeTab === 'help' && <WiredBtHelpPanel />}
       </main>
     </div>
   );

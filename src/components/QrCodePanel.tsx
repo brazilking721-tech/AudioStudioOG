@@ -146,7 +146,7 @@ export function QrCodePanel({
   if (!session) {
     return (
       <div className="py-10 text-center space-y-3">
-        <p className="text-sm text-zinc-300">
+        <p className="text-sm font-semibold text-[#111111]">
           {signalingState === 'disconnected'
             ? 'Connection paused. Retrying…'
             : 'Getting your QR code…'}
@@ -155,7 +155,7 @@ export function QrCodePanel({
           <button
             type="button"
             onClick={onRetry}
-            className="min-h-[36px] px-4 py-1.5 rounded-lg border border-white/12 text-xs font-medium text-zinc-200 hover:bg-white/[0.06] inline-flex items-center gap-1.5"
+            className="nb-btn bg-[#FFD426] text-[#111111] min-h-[40px] px-4 py-2 text-xs font-bold inline-flex items-center gap-1.5"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             Retry now
@@ -170,29 +170,29 @@ export function QrCodePanel({
 
   return (
     <div className="flex flex-col items-center gap-3.5 text-center">
-      {/* Crisp white QR code (server PNG primary, client data URL fallback) */}
-      <div className="w-[184px] h-[184px] rounded-2xl bg-white p-1.5 flex items-center justify-center shrink-0">
+      {/* Crisp white QR code framed in bold neo-brutalist border + shadow */}
+      <div className="w-[188px] h-[188px] rounded-2xl bg-white border-[2.5px] border-[#111111] shadow-[4px_4px_0_#111111] p-1.5 flex items-center justify-center shrink-0">
         {expired ? (
           <div className="text-center px-3 space-y-2">
-            <p className="text-xs font-medium text-zinc-900">Code expired</p>
+            <p className="text-xs font-bold text-[#111111]">Code expired</p>
             <button
               type="button"
               onClick={onRegenerate}
-              className="px-3 py-1.5 rounded-lg bg-zinc-900 text-white text-xs font-medium"
+              className="nb-btn px-3 py-1.5 bg-[#FFD426] text-[#111111] text-xs font-bold"
             >
               Refresh
             </button>
           </div>
         ) : qrMode === 'failed' ? (
           <div className="text-center px-3 space-y-2">
-            <p className="text-xs font-medium text-zinc-900">QR could not load</p>
+            <p className="text-xs font-bold text-[#111111]">QR could not load</p>
             <button
               type="button"
               onClick={() => {
                 setQrRetryNonce((n) => n + 1);
                 setQrMode('server');
               }}
-              className="px-3 py-1.5 rounded-lg bg-zinc-900 text-white text-xs font-medium inline-flex items-center gap-1"
+              className="nb-btn px-3 py-1.5 bg-[#FFD426] text-[#111111] text-xs font-bold inline-flex items-center gap-1"
             >
               <RefreshCw className="w-3 h-3" />
               Retry
@@ -212,20 +212,20 @@ export function QrCodePanel({
             }}
           />
         ) : (
-          <p className="text-xs font-medium text-zinc-900">Loading QR…</p>
+          <p className="text-xs font-bold text-[#111111]">Loading QR…</p>
         )}
       </div>
 
       {/* 6-digit code */}
       <div className="space-y-0.5">
         <p
-          className={`font-mono tabular-nums text-3xl font-semibold tracking-[0.2em] ${
-            expired ? 'text-zinc-600 line-through' : 'text-zinc-50'
+          className={`font-mono tabular-nums text-3xl font-bold tracking-[0.18em] ${
+            expired ? 'text-[#111111]/40 line-through' : 'text-[#111111]'
           }`}
         >
           {session.pairingCode.slice(0, 3)} {session.pairingCode.slice(3)}
         </p>
-        <p className="text-xs text-zinc-500 font-mono tabular-nums">
+        <p className="text-xs text-[#111111]/60 font-mono tabular-nums font-medium">
           {expired
             ? 'Expired — tap New'
             : `${signalingState === 'disconnected' ? 'Reconnecting · ' : ''}Valid ${formatCountdown(remainingMs)}`}
@@ -237,25 +237,25 @@ export function QrCodePanel({
         <button
           type="button"
           onClick={() => void handleCopy(session.pairingCode, 'code')}
-          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-white/12 text-xs font-medium text-zinc-200 hover:bg-white/[0.06] inline-flex items-center gap-1.5 whitespace-nowrap"
+          className="nb-btn min-h-[38px] px-3 py-1.5 bg-white text-[#111111] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
         >
-          {copied === 'code' ? <Check className="w-3.5 h-3.5 text-lime-400" /> : <Copy className="w-3.5 h-3.5" />}
+          {copied === 'code' ? <Check className="w-3.5 h-3.5 text-[#178A35]" /> : <Copy className="w-3.5 h-3.5" />}
           {copied === 'code' ? 'Copied' : 'Copy code'}
         </button>
 
         <button
           type="button"
           onClick={() => void handleCopy(effectiveUrl, 'link')}
-          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-white/12 text-xs font-medium text-zinc-200 hover:bg-white/[0.06] inline-flex items-center gap-1.5 whitespace-nowrap"
+          className="nb-btn min-h-[38px] px-3 py-1.5 bg-white text-[#111111] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
         >
-          {copied === 'link' ? <Check className="w-3.5 h-3.5 text-lime-400" /> : <Copy className="w-3.5 h-3.5" />}
+          {copied === 'link' ? <Check className="w-3.5 h-3.5 text-[#178A35]" /> : <Copy className="w-3.5 h-3.5" />}
           {copied === 'link' ? 'Copied' : 'Copy link'}
         </button>
 
         <button
           type="button"
           onClick={onRegenerate}
-          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-white/12 text-xs font-medium text-zinc-300 hover:bg-white/[0.06] inline-flex items-center gap-1.5 whitespace-nowrap"
+          className="nb-btn min-h-[38px] px-3 py-1.5 bg-[#FFD426] text-[#111111] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
         >
           <RefreshCw className="w-3.5 h-3.5" />
           New
@@ -263,21 +263,21 @@ export function QrCodePanel({
       </div>
 
       {showPrivateWarning && (
-        <div className="w-full rounded-xl bg-amber-400/10 border border-amber-400/30 px-3 py-2 text-left flex items-start gap-2">
-          <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
-          <p className="text-[11px] leading-snug text-amber-100/90">
-            This is a private editor preview link — phones cannot open it directly. Open the{' '}
-            <strong className="font-semibold text-amber-50">Shared / Published link</strong> on both laptop and phone to scan and connect.
+        <div className="w-full rounded-xl bg-[#FFE48C] border-2 border-[#111111] px-3 py-2 text-left flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 text-[#111111] shrink-0 mt-0.5" />
+          <p className="text-[11px] leading-snug font-medium text-[#111111]">
+            Private editor preview link — phones cannot open it directly. Open the{' '}
+            <strong className="font-bold">Shared / Published link</strong> on both laptop and phone to scan and connect.
           </p>
         </div>
       )}
 
-      <div className="flex flex-wrap justify-center items-center gap-x-4 gap-y-1 text-xs">
+      <div className="flex flex-wrap justify-center items-center gap-x-4 gap-y-1 text-xs font-bold">
         <a
           href={effectiveUrl}
           target="_blank"
           rel="noopener noreferrer"
-          className="text-lime-300 hover:text-lime-200 inline-flex items-center gap-1 font-medium"
+          className="text-[#111111] underline decoration-2 underline-offset-2 hover:text-[#6B4AE2] inline-flex items-center gap-1"
         >
           <ExternalLink className="w-3.5 h-3.5" />
           Test in new tab
@@ -285,7 +285,7 @@ export function QrCodePanel({
         <button
           type="button"
           onClick={() => setShowCustomUrl((v) => !v)}
-          className="text-zinc-500 hover:text-zinc-300"
+          className="text-[#111111]/60 hover:text-[#111111]"
         >
           {showCustomUrl ? 'Hide link' : 'Custom link'}
         </button>
@@ -297,7 +297,7 @@ export function QrCodePanel({
           value={customUrl}
           onChange={(e) => setCustomUrl(e.target.value)}
           placeholder="Paste shared link or http://192.168.x.x:3000"
-          className="w-full h-9 rounded-lg bg-black/50 border border-white/12 px-3 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-lime-400/70 focus:outline-none"
+          className="w-full h-10 rounded-xl bg-[#FAF9F5] border-2 border-[#111111] px-3 text-xs font-mono text-[#111111] placeholder:text-[#111111]/40 focus:outline-none"
         />
       )}
     </div>

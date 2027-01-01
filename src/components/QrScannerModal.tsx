@@ -185,15 +185,17 @@ export function QrScannerModal({ onDecoded, onClose }: QrScannerModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-[#111111]/60 backdrop-blur-[2px] flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Scan QR code"
     >
-      <div className="w-full max-w-sm rounded-2xl bg-[#111114] border border-white/10 overflow-hidden shadow-2xl">
-        <div className="px-5 py-4 flex items-center justify-between border-b border-white/[0.08]">
-          <div className="flex items-center gap-2 text-zinc-50 font-medium text-sm">
-            <Camera className="w-4 h-4 text-lime-400" />
+      <div className="w-full max-w-sm rounded-2xl bg-[#FAF9F5] border-[3px] border-[#111111] shadow-[6px_6px_0_#111111] overflow-hidden">
+        <div className="px-5 py-3.5 flex items-center justify-between border-b-[2.5px] border-[#111111] bg-white">
+          <div className="flex items-center gap-2.5 text-[#111111] font-display font-extrabold text-sm">
+            <span className="nb-icon-tile w-8 h-8 bg-[#8C6BFF]">
+              <Camera className="w-4 h-4" strokeWidth={2.5} />
+            </span>
             Scan QR Code
           </div>
           <button
@@ -202,14 +204,14 @@ export function QrScannerModal({ onDecoded, onClose }: QrScannerModalProps) {
               stopCamera();
               onClose();
             }}
-            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08]"
+            className="nb-btn w-9 h-9 bg-white text-[#111111] flex items-center justify-center"
             aria-label="Close scanner"
           >
-            <X className="w-4 h-4" />
+            <X className="w-4 h-4" strokeWidth={2.5} />
           </button>
         </div>
 
-        <div className="relative aspect-square bg-black overflow-hidden">
+        <div className="relative aspect-square bg-[#111111] overflow-hidden">
           <video
             ref={videoRef}
             playsInline
@@ -221,14 +223,14 @@ export function QrScannerModal({ onDecoded, onClose }: QrScannerModalProps) {
 
           {cameraState === 'active' && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-              <div className="w-56 h-56 rounded-2xl border-2 border-lime-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]" />
+              <div className="w-56 h-56 rounded-2xl border-[3px] border-[#FFD426] shadow-[0_0_0_9999px_rgba(17,17,17,0.45)]" />
             </div>
           )}
 
           {cameraState !== 'active' && (
             <div className="absolute inset-0 flex flex-col items-center justify-center px-6 text-center gap-2">
-              <Camera className="w-8 h-8 text-zinc-600" />
-              <p className="text-xs text-zinc-400 leading-relaxed">
+              <Camera className="w-8 h-8 text-white/40" />
+              <p className="text-xs font-medium text-white/85 leading-relaxed">
                 {cameraState === 'starting'
                   ? 'Opening camera…'
                   : message || 'Camera unavailable.'}
@@ -237,11 +239,13 @@ export function QrScannerModal({ onDecoded, onClose }: QrScannerModalProps) {
           )}
         </div>
 
-        <div className="p-4 space-y-3">
+        <div className="p-4 space-y-3 bg-[#FAF9F5]">
           {message && cameraState === 'active' && (
-            <p className="text-xs text-amber-300 text-center">{message}</p>
+            <p className="text-xs font-bold text-[#111111] bg-[#FFE48C] border-2 border-[#111111] rounded-lg px-2.5 py-1.5 text-center">
+              {message}
+            </p>
           )}
-          <p className="text-xs text-zinc-400 text-center">
+          <p className="text-xs font-medium text-[#111111]/70 text-center">
             Point your camera at the QR code shown on your laptop.
           </p>
 
@@ -259,9 +263,9 @@ export function QrScannerModal({ onDecoded, onClose }: QrScannerModalProps) {
           <button
             type="button"
             onClick={() => fileRef.current?.click()}
-            className="w-full min-h-[42px] px-4 py-2 rounded-xl border border-white/12 text-xs font-medium text-zinc-200 hover:bg-white/[0.06] inline-flex items-center justify-center gap-2"
+            className="nb-btn w-full min-h-[44px] px-4 py-2 bg-[#FFD426] text-[#111111] text-xs font-bold inline-flex items-center justify-center gap-2"
           >
-            <ImageUp className="w-4 h-4 text-lime-400" />
+            <ImageUp className="w-4 h-4" strokeWidth={2.5} />
             Upload QR photo instead
           </button>
         </div>

@@ -24,22 +24,28 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const PAIRING_CODE_TTL_MS = Math.max(
   60_000,
-  Math.min(1_800_000, Number(process.env.PAIRING_CODE_TTL_MS || 300_000)),
+  Math.min(1_800_000, Number(process.env.PAIRING_CODE_TTL_MS || 600_000)),
 );
 const MAX_RECEIVERS_PER_SESSION = 8;
-const MAX_JOIN_ATTEMPTS_PER_MINUTE = 25;
+const MAX_JOIN_ATTEMPTS_PER_MINUTE = 30;
 const MAX_QR_REQUESTS_PER_MINUTE = 120;
-const HOST_DISCONNECT_GRACE_MS = 45_000;
+const HOST_DISCONNECT_GRACE_MS = 90_000;
+const HTTP_HOST_IDLE_MS = 120_000;
+const HTTP_RECEIVER_IDLE_MS = 45_000;
+const MAX_QUEUE_SIZE = 200;
 const WS_MAX_PAYLOAD = 64 * 1024;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 interface ReceiverRecord {
   receiverId: string;
+  receiverTokenHash: string;
   deviceName: string;
   userAgentSummary: string;
   joinedAt: number;
   approved: boolean;
-  ws: WebSocket;
+  ws: WebSocket | null;
+  queue: ServerToClientMessage[];
+  lastSeenAt: number;
 }
 
 interface HostSession {
@@ -50,6 +56,8 @@ interface HostSession {
   pairingToken: string;
   expiresAt: number;
   hostWs: WebSocket | null;
+  hostQueue: ServerToClientMessage[];
+  lastHostSeenAt: number;
   disconnectTimer: ReturnType<typeof setTimeout> | null;
   streaming: boolean;
   sourceLabel: string;
@@ -268,14 +276,56 @@ function verifyHost(sessionId: string, hostToken: string): HostSession | null {
   return session;
 }
 
+function verifyReceiver(
+  sessionId: string,
+  receiverId: string,
+  receiverToken: string,
+): { session: HostSession; receiver: ReceiverRecord } | null {
+  const session = sessions.get(sessionId);
+  if (!session) return null;
+  const receiver = session.receivers.get(receiverId);
+  if (!receiver) return null;
+  if (typeof receiverToken !== 'string' || !receiverToken) return null;
+  if (!timingSafeMatch(receiver.receiverTokenHash, hashToken(receiverToken))) return null;
+  return { session, receiver };
+}
+
+function pushToQueue(queue: ServerToClientMessage[], msg: ServerToClientMessage): void {
+  if (queue.length >= MAX_QUEUE_SIZE) {
+    queue.shift();
+  }
+  queue.push(msg);
+}
+
+function notifyHost(session: HostSession, message: ServerToClientMessage): void {
+  if (session.hostWs && session.hostWs.readyState === WebSocket.OPEN) {
+    sendJson(session.hostWs, message);
+  } else {
+    pushToQueue(session.hostQueue, message);
+  }
+}
+
+function notifyReceiver(receiver: ReceiverRecord, message: ServerToClientMessage): void {
+  if (receiver.ws && receiver.ws.readyState === WebSocket.OPEN) {
+    sendJson(receiver.ws, message);
+  } else {
+    pushToQueue(receiver.queue, message);
+  }
+}
+
 function scheduleSessionCleanup(session: HostSession): void {
   if (session.disconnectTimer) {
     clearTimeout(session.disconnectTimer);
   }
   session.disconnectTimer = setTimeout(() => {
     const current = sessions.get(session.sessionId);
-    if (current && (!current.hostWs || current.hostWs.readyState !== WebSocket.OPEN)) {
+    if (!current) return;
+    const hasOpenWs = Boolean(current.hostWs && current.hostWs.readyState === WebSocket.OPEN);
+    const recentlyPolled = Date.now() - current.lastHostSeenAt < HTTP_HOST_IDLE_MS;
+    if (!hasOpenWs && !recentlyPolled) {
       cleanupSession(session.sessionId);
+    } else if (!hasOpenWs) {
+      scheduleSessionCleanup(current);
     }
   }, HOST_DISCONNECT_GRACE_MS);
   session.disconnectTimer.unref();
@@ -303,6 +353,8 @@ function createHostSession(
     pairingToken,
     expiresAt,
     hostWs: ws,
+    hostQueue: [],
+    lastHostSeenAt: Date.now(),
     disconnectTimer: null,
     streaming: false,
     sourceLabel: 'None',
@@ -329,24 +381,44 @@ function cleanupSession(sessionId: string): void {
   }
   codeToSessionId.delete(session.pairingCode);
   for (const receiver of session.receivers.values()) {
-    sendJson(receiver.ws, { type: 'receiver:host-disconnected' });
-    const rMeta = socketMeta.get(receiver.ws);
-    if (rMeta) {
-      rMeta.sessionId = null;
-      rMeta.receiverId = null;
+    notifyReceiver(receiver, { type: 'receiver:host-disconnected' });
+    if (receiver.ws) {
+      const rMeta = socketMeta.get(receiver.ws);
+      if (rMeta) {
+        rMeta.sessionId = null;
+        rMeta.receiverId = null;
+      }
     }
   }
   session.receivers.clear();
   sessions.delete(sessionId);
 }
 
-// Periodically expire unused pairing codes (active receivers remain connected)
+// Periodically expire unused pairing codes & stale HTTP-only sessions/receivers
 const cleanupTimer = setInterval(() => {
   const now = Date.now();
   for (const [code, sessionId] of codeToSessionId.entries()) {
     const session = sessions.get(sessionId);
     if (!session || session.expiresAt <= now) {
       codeToSessionId.delete(code);
+    }
+  }
+  for (const [sessionId, session] of sessions.entries()) {
+    const hostHasWs = Boolean(session.hostWs && session.hostWs.readyState === WebSocket.OPEN);
+    if (!hostHasWs && now - session.lastHostSeenAt > HTTP_HOST_IDLE_MS) {
+      cleanupSession(sessionId);
+      continue;
+    }
+    for (const [receiverId, rec] of session.receivers.entries()) {
+      const recHasWs = Boolean(rec.ws && rec.ws.readyState === WebSocket.OPEN);
+      if (!recHasWs && now - rec.lastSeenAt > HTTP_RECEIVER_IDLE_MS) {
+        session.receivers.delete(receiverId);
+        notifyHost(session, {
+          type: 'host:receiver-left',
+          receiverId,
+          reason: 'Connection timed out',
+        });
+      }
     }
   }
   const cutoff = now - 60_000;
@@ -459,10 +531,291 @@ app.post('/api/host/regenerate', (req, res) => {
     session.baseUrl = resolveRequestBaseUrl(req, body.clientOrigin);
   }
   codeToSessionId.set(session.pairingCode, session.sessionId);
+  session.lastHostSeenAt = Date.now();
   res.json({
     session: toSnapshot(session),
     serverTime: Date.now(),
   });
+});
+
+// Pure HTTPS Signaling Endpoints (zero WebSocket dependency — works on preview AND published Cloud Run!)
+app.post('/api/host/poll', (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const session = verifyHost(
+    typeof body.sessionId === 'string' ? body.sessionId : '',
+    typeof body.hostToken === 'string' ? body.hostToken : '',
+  );
+  if (!session) {
+    res.status(401).json({ error: 'SESSION_EXPIRED' });
+    return;
+  }
+  session.lastHostSeenAt = Date.now();
+  const events = session.hostQueue.splice(0, session.hostQueue.length);
+  res.json({
+    events,
+    streaming: session.streaming,
+    serverTime: Date.now(),
+  });
+});
+
+app.post('/api/host/action', (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const session = verifyHost(
+    typeof body.sessionId === 'string' ? body.sessionId : '',
+    typeof body.hostToken === 'string' ? body.hostToken : '',
+  );
+  if (!session) {
+    res.status(401).json({ error: 'SESSION_EXPIRED' });
+    return;
+  }
+  session.lastHostSeenAt = Date.now();
+  const action = typeof body.action === 'string' ? body.action : '';
+  const receiverId = typeof body.receiverId === 'string' ? body.receiverId : '';
+
+  if (action === 'approve') {
+    const rec = session.receivers.get(receiverId);
+    if (!rec) {
+      res.status(404).json({ error: 'Device is no longer waiting.' });
+      return;
+    }
+    rec.approved = true;
+    notifyReceiver(rec, {
+      type: 'receiver:approved',
+      sessionId: session.sessionId,
+      hostName: session.hostName,
+      receiverId: rec.receiverId,
+      streaming: session.streaming,
+      sourceLabel: session.sourceLabel,
+    });
+    res.json({ ok: true, receiverId: rec.receiverId });
+    return;
+  }
+
+  if (action === 'decline') {
+    const rec = session.receivers.get(receiverId);
+    if (rec) {
+      session.receivers.delete(receiverId);
+      notifyReceiver(rec, {
+        type: 'receiver:declined',
+        reason: 'The host declined this connection request.',
+      });
+      if (rec.ws) {
+        const rMeta = socketMeta.get(rec.ws);
+        if (rMeta) {
+          rMeta.sessionId = null;
+          rMeta.receiverId = null;
+        }
+      }
+    }
+    res.json({ ok: true });
+    return;
+  }
+
+  if (action === 'kick') {
+    const rec = session.receivers.get(receiverId);
+    if (rec) {
+      session.receivers.delete(receiverId);
+      notifyReceiver(rec, {
+        type: 'receiver:kicked',
+        reason: 'Disconnected by host.',
+      });
+      if (rec.ws) {
+        const rMeta = socketMeta.get(rec.ws);
+        if (rMeta) {
+          rMeta.sessionId = null;
+          rMeta.receiverId = null;
+        }
+      }
+    }
+    res.json({ ok: true });
+    return;
+  }
+
+  if (action === 'stream-status') {
+    session.streaming = Boolean(body.streaming);
+    session.sourceLabel = sanitizeLabel(body.sourceLabel, 'Live Audio', 40);
+    for (const rec of session.receivers.values()) {
+      if (rec.approved) {
+        notifyReceiver(rec, {
+          type: 'receiver:host-status',
+          streaming: session.streaming,
+          sourceLabel: session.sourceLabel,
+        });
+      }
+    }
+    res.json({ ok: true });
+    return;
+  }
+
+  res.status(400).json({ error: 'Unknown action.' });
+});
+
+app.post('/api/host/signal', (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const session = verifyHost(
+    typeof body.sessionId === 'string' ? body.sessionId : '',
+    typeof body.hostToken === 'string' ? body.hostToken : '',
+  );
+  if (!session) {
+    res.status(401).json({ error: 'SESSION_EXPIRED' });
+    return;
+  }
+  session.lastHostSeenAt = Date.now();
+  const targetId = typeof body.targetId === 'string' ? body.targetId : '';
+  const target = session.receivers.get(targetId);
+  if (!target || !target.approved) {
+    res.status(404).json({ error: 'Target receiver not found or not approved.' });
+    return;
+  }
+  const payload = body.payload as {
+    kind: 'offer' | 'answer' | 'ice-candidate';
+    sdp?: RTCSessionDescriptionInit;
+    candidate?: RTCIceCandidateInit;
+  };
+  if (!payload || typeof payload.kind !== 'string') {
+    res.status(400).json({ error: 'Invalid signal payload.' });
+    return;
+  }
+  notifyReceiver(target, {
+    type: 'signal:relay',
+    fromId: 'host',
+    payload,
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/receiver/join', (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkRateLimit(clientIp)) {
+    res.status(429).json({ error: 'Too many join attempts. Please wait a minute.' });
+    return;
+  }
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const cleanCode = typeof body.pairingCode === 'string' ? body.pairingCode.replace(/\D/g, '') : '';
+  if (cleanCode.length !== 6) {
+    res.status(400).json({ error: 'Please enter a valid 6-digit pairing code.' });
+    return;
+  }
+  const sessionId = codeToSessionId.get(cleanCode);
+  const session = sessionId ? sessions.get(sessionId) : undefined;
+  if (!session || session.expiresAt <= Date.now()) {
+    if (sessionId) codeToSessionId.delete(cleanCode);
+    res.status(404).json({ error: 'Pairing code is invalid or expired. Check the code on your laptop.' });
+    return;
+  }
+  if (typeof body.pairingToken === 'string' && body.pairingToken.trim()) {
+    if (!timingSafeMatch(session.pairingToken, body.pairingToken.trim())) {
+      res.status(403).json({ error: 'QR link expired. Type the 6-digit code shown on your laptop.' });
+      return;
+    }
+  }
+  if (session.receivers.size >= MAX_RECEIVERS_PER_SESSION) {
+    res.status(409).json({ error: `This host reached the ${MAX_RECEIVERS_PER_SESSION}-device limit.` });
+    return;
+  }
+
+  const receiverId = crypto.randomBytes(10).toString('base64url');
+  const receiverToken = crypto.randomBytes(20).toString('base64url');
+  const deviceName = sanitizeLabel(body.deviceName, 'Mobile Receiver', 36);
+  const userAgentSummary = sanitizeLabel(body.userAgentSummary, 'Browser', 36);
+
+  const rec: ReceiverRecord = {
+    receiverId,
+    receiverTokenHash: hashToken(receiverToken),
+    deviceName,
+    userAgentSummary,
+    joinedAt: Date.now(),
+    approved: false,
+    ws: null,
+    queue: [],
+    lastSeenAt: Date.now(),
+  };
+  session.receivers.set(receiverId, rec);
+
+  const info: ReceiverInfo = {
+    receiverId,
+    deviceName,
+    userAgentSummary,
+    joinedAt: rec.joinedAt,
+    approved: false,
+  };
+  notifyHost(session, { type: 'host:receiver-request', receiver: info });
+
+  res.json({
+    sessionId: session.sessionId,
+    receiverId,
+    receiverToken,
+    hostName: session.hostName,
+    streaming: session.streaming,
+    serverTime: Date.now(),
+  });
+});
+
+app.post('/api/receiver/poll', (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const verified = verifyReceiver(
+    typeof body.sessionId === 'string' ? body.sessionId : '',
+    typeof body.receiverId === 'string' ? body.receiverId : '',
+    typeof body.receiverToken === 'string' ? body.receiverToken : '',
+  );
+  if (!verified) {
+    res.status(401).json({ error: 'DISCONNECTED' });
+    return;
+  }
+  verified.receiver.lastSeenAt = Date.now();
+  const events = verified.receiver.queue.splice(0, verified.receiver.queue.length);
+  res.json({
+    events,
+    streaming: verified.session.streaming,
+    serverTime: Date.now(),
+  });
+});
+
+app.post('/api/receiver/signal', (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const verified = verifyReceiver(
+    typeof body.sessionId === 'string' ? body.sessionId : '',
+    typeof body.receiverId === 'string' ? body.receiverId : '',
+    typeof body.receiverToken === 'string' ? body.receiverToken : '',
+  );
+  if (!verified || !verified.receiver.approved) {
+    res.status(401).json({ error: 'UNAUTHORIZED' });
+    return;
+  }
+  verified.receiver.lastSeenAt = Date.now();
+  const payload = body.payload as {
+    kind: 'offer' | 'answer' | 'ice-candidate';
+    sdp?: RTCSessionDescriptionInit;
+    candidate?: RTCIceCandidateInit;
+  };
+  if (!payload || typeof payload.kind !== 'string') {
+    res.status(400).json({ error: 'Invalid signal payload.' });
+    return;
+  }
+  notifyHost(verified.session, {
+    type: 'signal:relay',
+    fromId: verified.receiver.receiverId,
+    payload,
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/receiver/leave', (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const verified = verifyReceiver(
+    typeof body.sessionId === 'string' ? body.sessionId : '',
+    typeof body.receiverId === 'string' ? body.receiverId : '',
+    typeof body.receiverToken === 'string' ? body.receiverToken : '',
+  );
+  if (verified) {
+    verified.session.receivers.delete(verified.receiver.receiverId);
+    notifyHost(verified.session, {
+      type: 'host:receiver-left',
+      receiverId: verified.receiver.receiverId,
+      reason: 'Disconnected',
+    });
+  }
+  res.json({ ok: true });
 });
 
 app.get('/api/qr.png', async (req, res) => {
@@ -684,7 +1037,7 @@ wss.on('connection', (ws, req) => {
         }
         receiver.approved = true;
         sendJson(ws, { type: 'host:receiver-approved', receiverId: receiver.receiverId });
-        sendJson(receiver.ws, {
+        notifyReceiver(receiver, {
           type: 'receiver:approved',
           sessionId: session.sessionId,
           hostName: session.hostName,
@@ -701,14 +1054,16 @@ wss.on('connection', (ws, req) => {
         const receiver = session.receivers.get(msg.receiverId);
         if (!receiver) return;
         session.receivers.delete(msg.receiverId);
-        sendJson(receiver.ws, {
+        notifyReceiver(receiver, {
           type: 'receiver:declined',
           reason: 'The host declined this connection request.',
         });
-        const rMeta = socketMeta.get(receiver.ws);
-        if (rMeta) {
-          rMeta.sessionId = null;
-          rMeta.receiverId = null;
+        if (receiver.ws) {
+          const rMeta = socketMeta.get(receiver.ws);
+          if (rMeta) {
+            rMeta.sessionId = null;
+            rMeta.receiverId = null;
+          }
         }
         break;
       }
@@ -719,7 +1074,7 @@ wss.on('connection', (ws, req) => {
         const receiver = session.receivers.get(msg.receiverId);
         if (!receiver) return;
         session.receivers.delete(msg.receiverId);
-        sendJson(receiver.ws, {
+        notifyReceiver(receiver, {
           type: 'receiver:kicked',
           reason: 'Disconnected by host.',
         });
@@ -728,10 +1083,12 @@ wss.on('connection', (ws, req) => {
           receiverId: msg.receiverId,
           reason: 'Removed by host',
         });
-        const rMeta = socketMeta.get(receiver.ws);
-        if (rMeta) {
-          rMeta.sessionId = null;
-          rMeta.receiverId = null;
+        if (receiver.ws) {
+          const rMeta = socketMeta.get(receiver.ws);
+          if (rMeta) {
+            rMeta.sessionId = null;
+            rMeta.receiverId = null;
+          }
         }
         break;
       }
@@ -743,7 +1100,7 @@ wss.on('connection', (ws, req) => {
         session.sourceLabel = sanitizeLabel(msg.sourceLabel, 'Live Audio', 40);
         for (const receiver of session.receivers.values()) {
           if (receiver.approved) {
-            sendJson(receiver.ws, {
+            notifyReceiver(receiver, {
               type: 'receiver:host-status',
               streaming: session.streaming,
               sourceLabel: session.sourceLabel,
@@ -805,16 +1162,20 @@ wss.on('connection', (ws, req) => {
         }
 
         const receiverId = crypto.randomBytes(10).toString('base64url');
+        const receiverToken = crypto.randomBytes(20).toString('base64url');
         const deviceName = sanitizeLabel(msg.deviceName, 'Mobile Receiver', 36);
         const userAgentSummary = sanitizeLabel(msg.userAgentSummary, 'Browser', 36);
 
         const rec: ReceiverRecord = {
           receiverId,
+          receiverTokenHash: hashToken(receiverToken),
           deviceName,
           userAgentSummary,
           joinedAt: Date.now(),
           approved: false,
           ws,
+          queue: [],
+          lastSeenAt: Date.now(),
         };
         session.receivers.set(receiverId, rec);
         meta.role = 'receiver';
@@ -835,7 +1196,7 @@ wss.on('connection', (ws, req) => {
           hostName: session.hostName,
           receiverId,
         });
-        sendJson(session.hostWs, { type: 'host:receiver-request', receiver: info });
+        notifyHost(session, { type: 'host:receiver-request', receiver: info });
         break;
       }
 
@@ -844,7 +1205,7 @@ wss.on('connection', (ws, req) => {
           const session = sessions.get(meta.sessionId);
           if (session) {
             session.receivers.delete(meta.receiverId);
-            sendJson(session.hostWs, {
+            notifyHost(session, {
               type: 'host:receiver-left',
               receiverId: meta.receiverId,
               reason: 'Disconnected',
@@ -864,7 +1225,7 @@ wss.on('connection', (ws, req) => {
         if (meta.role === 'host') {
           const target = session.receivers.get(msg.targetId);
           if (!target || !target.approved) return;
-          sendJson(target.ws, {
+          notifyReceiver(target, {
             type: 'signal:relay',
             fromId: 'host',
             payload: msg.payload,
@@ -872,7 +1233,7 @@ wss.on('connection', (ws, req) => {
         } else if (meta.role === 'receiver' && meta.receiverId) {
           const sender = session.receivers.get(meta.receiverId);
           if (!sender || !sender.approved) return;
-          sendJson(session.hostWs, {
+          notifyHost(session, {
             type: 'signal:relay',
             fromId: meta.receiverId,
             payload: msg.payload,

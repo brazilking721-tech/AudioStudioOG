@@ -63,11 +63,11 @@ export function MobileReceiver({
   const [hasRemoteAudio, setHasRemoteAudio] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showScanner, setShowScanner] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
   const [analyserNode, setAnalyserNode] = useState<AnalyserNode | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const dcRef = useRef<RTCDataChannel | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -76,6 +76,9 @@ export function MobileReceiver({
   const streamSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const qualityModeRef = useRef<QualityMode>('balanced');
+  const sessionCredsRef = useRef<{ sessionId: string; receiverId: string; receiverToken: string } | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const pollInFlightRef = useRef(false);
   const iceConfigRef = useRef<IceServerConfig>({
     iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
     hasTurn: false,
@@ -112,6 +115,39 @@ export function MobileReceiver({
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
+
+  const stopPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const sendReceiverSignal = useCallback(
+    async (payload: {
+      kind: 'offer' | 'answer' | 'ice-candidate';
+      sdp?: RTCSessionDescriptionInit | null;
+      candidate?: RTCIceCandidateInit;
+    }) => {
+      const creds = sessionCredsRef.current;
+      if (!creds) return;
+      try {
+        await fetch('/api/receiver/signal', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: creds.sessionId,
+            receiverId: creds.receiverId,
+            receiverToken: creds.receiverToken,
+            payload,
+          }),
+        });
+      } catch {
+        // ignore transient network blip
+      }
+    },
+    [],
+  );
 
   const ensurePlaybackGraph = useCallback(
     async (stream: MediaStream | null) => {
@@ -210,163 +246,118 @@ export function MobileReceiver({
     });
   }, []);
 
-  const setupPeerConnection = useCallback(
-    (ws: WebSocket) => {
-      teardownPeer();
-      const pc = new RTCPeerConnection({ iceServers: iceConfigRef.current.iceServers });
-      pcRef.current = pc;
+  const setupPeerConnection = useCallback(() => {
+    teardownPeer();
+    const pc = new RTCPeerConnection({ iceServers: iceConfigRef.current.iceServers });
+    pcRef.current = pc;
 
-      pc.onicecandidate = (event) => {
-        if (event.candidate && ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'signal:relay',
-              targetId: 'host',
-              payload: { kind: 'ice-candidate', candidate: event.candidate.toJSON() },
-            }),
-          );
-        }
-      };
-
-      pc.ontrack = (event) => {
-        const stream = event.streams[0] || new MediaStream([event.track]);
-        remoteStreamRef.current = stream;
-        setHasRemoteAudio(true);
-        applyJitterBufferTarget(pc, qualityModeRef.current);
-        void ensurePlaybackGraph(stream);
-      };
-
-      pc.ondatachannel = (event) => {
-        const channel = event.channel;
-        dcRef.current = channel;
-        channel.onopen = () => {
-          sendDataChannelMessage(channel, {
-            type: 'receiver:name',
-            deviceName: deviceName.trim() || getShortDeviceName(),
-          });
-        };
-        channel.onmessage = (msgEv) => {
-          try {
-            const msg = JSON.parse(String(msgEv.data)) as DataChannelMessage;
-            if (msg.type === 'dc:ping') {
-              sendDataChannelMessage(channel, {
-                type: 'dc:pong',
-                sentAt: msg.sentAt,
-                receivedAt: Date.now(),
-              });
-            } else if (msg.type === 'control:update') {
-              const s = msg.state;
-              if (typeof s.volume === 'number') setLocalVolume(s.volume);
-              if (typeof s.muted === 'boolean') setLocalMuted(s.muted);
-              if (typeof s.masterVolume === 'number') setMasterVolume(s.masterVolume);
-              if (typeof s.masterMuted === 'boolean') setMasterMuted(s.masterMuted);
-              if (typeof s.syncOffsetMs === 'number') setSyncOffsetMs(s.syncOffsetMs);
-              if (typeof s.streaming === 'boolean') setHostStreaming(s.streaming);
-              if (s.qualityMode && QUALITY_PRESETS[s.qualityMode]) {
-                setQualityMode(s.qualityMode);
-                if (pcRef.current) applyJitterBufferTarget(pcRef.current, s.qualityMode);
-              }
-            }
-          } catch {
-            // ignore
-          }
-        };
-      };
-
-      return pc;
-    },
-    [applyJitterBufferTarget, deviceName, ensurePlaybackGraph, teardownPeer],
-  );
-
-  const connectWithCode = useCallback(async (overrideCode?: string, overrideToken?: string) => {
-    const cleanCode = (overrideCode ?? codeInput).replace(/\D/g, '').slice(0, 6);
-    const activeToken = overrideToken !== undefined ? overrideToken : tokenInput;
-    if (cleanCode.length !== 6) {
-      setErrorMsg('Enter the 6-digit code shown on your laptop.');
-      return;
-    }
-
-    setErrorMsg(null);
-    setPhase('connecting');
-
-    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
-      audioCtxRef.current.resume().catch(() => {});
-    }
-
-    try {
-      const res = await fetch(`/api/pair/validate?code=${encodeURIComponent(cleanCode)}`);
-      const data = await res.json();
-      if (!res.ok || !data.valid) {
-        setPhase('pair');
-        setErrorMsg(data.reason || 'Code is invalid or expired.');
-        return;
+    pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        void sendReceiverSignal({
+          kind: 'ice-candidate',
+          candidate: event.candidate.toJSON(),
+        });
       }
-      setHostName(data.hostName || 'Laptop');
-    } catch {
-      setPhase('pair');
-      setErrorMsg('Could not reach the server.');
-      return;
-    }
-
-    wsRef.current?.close();
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      ws.send(
-        JSON.stringify({
-          type: 'receiver:join',
-          pairingCode: cleanCode,
-          pairingToken: activeToken || undefined,
-          deviceName: deviceName.trim() || getShortDeviceName(),
-          userAgentSummary: `${caps.osName} · ${caps.browserName.replace('Google ', '').replace('Microsoft ', '')}`,
-        }),
-      );
     };
 
-    ws.onmessage = async (event) => {
-      let msg: ServerToClientMessage;
-      try {
-        msg = JSON.parse(String(event.data)) as ServerToClientMessage;
-      } catch {
+    pc.ontrack = (event) => {
+      const stream = event.streams[0] || new MediaStream([event.track]);
+      remoteStreamRef.current = stream;
+      setHasRemoteAudio(true);
+      applyJitterBufferTarget(pc, qualityModeRef.current);
+      void ensurePlaybackGraph(stream);
+    };
+
+    pc.ondatachannel = (event) => {
+      const channel = event.channel;
+      dcRef.current = channel;
+      channel.onopen = () => {
+        sendDataChannelMessage(channel, {
+          type: 'receiver:name',
+          deviceName: deviceName.trim() || getShortDeviceName(),
+        });
+      };
+      channel.onmessage = (msgEv) => {
+        try {
+          const msg = JSON.parse(String(msgEv.data)) as DataChannelMessage;
+          if (msg.type === 'dc:ping') {
+            sendDataChannelMessage(channel, {
+              type: 'dc:pong',
+              sentAt: msg.sentAt,
+              receivedAt: Date.now(),
+            });
+          } else if (msg.type === 'control:update') {
+            const s = msg.state;
+            if (typeof s.volume === 'number') setLocalVolume(s.volume);
+            if (typeof s.muted === 'boolean') setLocalMuted(s.muted);
+            if (typeof s.masterVolume === 'number') setMasterVolume(s.masterVolume);
+            if (typeof s.masterMuted === 'boolean') setMasterMuted(s.masterMuted);
+            if (typeof s.syncOffsetMs === 'number') setSyncOffsetMs(s.syncOffsetMs);
+            if (typeof s.streaming === 'boolean') setHostStreaming(s.streaming);
+            if (s.qualityMode && QUALITY_PRESETS[s.qualityMode]) {
+              setQualityMode(s.qualityMode);
+              if (pcRef.current) applyJitterBufferTarget(pcRef.current, s.qualityMode);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      };
+    };
+
+    return pc;
+  }, [applyJitterBufferTarget, deviceName, ensurePlaybackGraph, sendReceiverSignal, teardownPeer]);
+
+  const pollReceiverEvents = useCallback(async () => {
+    const creds = sessionCredsRef.current;
+    if (!creds || pollInFlightRef.current) return;
+    pollInFlightRef.current = true;
+    try {
+      const res = await fetch('/api/receiver/poll', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(creds),
+      });
+      if (res.status === 401) {
+        stopPolling();
+        sessionCredsRef.current = null;
+        teardownPeer();
+        setPhase('disconnected');
+        setErrorMsg('Session ended or laptop closed. Enter the new 6-digit code to reconnect.');
         return;
       }
+      if (!res.ok) return;
+      const data = (await res.json()) as { events?: ServerToClientMessage[]; streaming?: boolean };
+      if (typeof data.streaming === 'boolean') setHostStreaming(data.streaming);
 
-      switch (msg.type) {
-        case 'receiver:waiting':
-          setHostName(msg.hostName);
-          setPhase('waiting-approval');
-          break;
-        case 'receiver:approved':
+      for (const msg of data.events || []) {
+        if (msg.type === 'receiver:approved') {
           setHostName(msg.hostName);
           setHostStreaming(msg.streaming);
           setPhase('connected');
-          setupPeerConnection(ws);
-          break;
-        case 'receiver:declined':
+          setupPeerConnection();
+        } else if (msg.type === 'receiver:declined') {
+          stopPolling();
+          sessionCredsRef.current = null;
           setPhase('declined');
           setErrorMsg(msg.reason);
           teardownPeer();
-          ws.close();
-          break;
-        case 'receiver:kicked':
+        } else if (msg.type === 'receiver:kicked') {
+          stopPolling();
+          sessionCredsRef.current = null;
           setPhase('disconnected');
           setErrorMsg('Disconnected by the laptop.');
           teardownPeer();
-          ws.close();
-          break;
-        case 'receiver:host-status':
+        } else if (msg.type === 'receiver:host-status') {
           setHostStreaming(msg.streaming);
-          break;
-        case 'receiver:host-disconnected':
+        } else if (msg.type === 'receiver:host-disconnected') {
+          stopPolling();
+          sessionCredsRef.current = null;
           setPhase('disconnected');
           setErrorMsg('The laptop closed its session.');
           teardownPeer();
-          ws.close();
-          break;
-        case 'signal:relay': {
-          const pc = pcRef.current ?? setupPeerConnection(ws);
+        } else if (msg.type === 'signal:relay') {
+          const pc = pcRef.current ?? setupPeerConnection();
           if (msg.payload.kind === 'offer' && msg.payload.sdp) {
             await pc.setRemoteDescription(msg.payload.sdp);
             const rawAnswer = await pc.createAnswer();
@@ -374,13 +365,7 @@ export function MobileReceiver({
               ? tuneOpusSdp(rawAnswer.sdp, qualityModeRef.current)
               : rawAnswer.sdp;
             await pc.setLocalDescription({ type: rawAnswer.type, sdp: tunedSdp });
-            ws.send(
-              JSON.stringify({
-                type: 'signal:relay',
-                targetId: 'host',
-                payload: { kind: 'answer', sdp: pc.localDescription },
-              }),
-            );
+            await sendReceiverSignal({ kind: 'answer', sdp: pc.localDescription });
             applyJitterBufferTarget(pc, qualityModeRef.current);
           } else if (msg.payload.kind === 'ice-candidate' && msg.payload.candidate) {
             try {
@@ -389,39 +374,108 @@ export function MobileReceiver({
               // ignore
             }
           }
-          break;
         }
-        case 'error':
-          setErrorMsg(msg.message);
-          break;
       }
-    };
+    } catch {
+      // Transient blip — retry next tick seamlessly
+    } finally {
+      pollInFlightRef.current = false;
+    }
+  }, [applyJitterBufferTarget, sendReceiverSignal, setupPeerConnection, stopPolling, teardownPeer]);
 
-    ws.onclose = () => {
-      setPhase((cur) => (cur === 'connected' || cur === 'waiting-approval' ? 'disconnected' : cur));
-    };
-  }, [applyJitterBufferTarget, caps.browserName, caps.osName, codeInput, deviceName, setupPeerConnection, teardownPeer, tokenInput]);
+  const connectWithCode = useCallback(
+    async (overrideCode?: string, overrideToken?: string) => {
+      const cleanCode = (overrideCode ?? codeInput).replace(/\D/g, '').slice(0, 6);
+      const activeToken = overrideToken !== undefined ? overrideToken : tokenInput;
+      if (cleanCode.length !== 6) {
+        setErrorMsg('Enter the 6-digit code shown on your laptop.');
+        return;
+      }
+
+      stopPolling();
+      setErrorMsg(null);
+      setPhase('connecting');
+
+      if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
+
+      try {
+        const res = await fetch('/api/receiver/join', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            pairingCode: cleanCode,
+            pairingToken: activeToken || undefined,
+            deviceName: deviceName.trim() || getShortDeviceName(),
+            userAgentSummary: `${caps.osName} · ${caps.browserName.replace('Google ', '').replace('Microsoft ', '')}`,
+          }),
+        });
+        const data = (await res.json()) as {
+          sessionId?: string;
+          receiverId?: string;
+          receiverToken?: string;
+          hostName?: string;
+          error?: string;
+        };
+        if (!res.ok || !data.sessionId || !data.receiverId || !data.receiverToken) {
+          setPhase('pair');
+          setErrorMsg(data.error || 'Pairing code is invalid or expired.');
+          return;
+        }
+        sessionCredsRef.current = {
+          sessionId: data.sessionId,
+          receiverId: data.receiverId,
+          receiverToken: data.receiverToken,
+        };
+        setHostName(data.hostName || 'Laptop');
+        setPhase('waiting-approval');
+        pollTimerRef.current = window.setInterval(() => {
+          void pollReceiverEvents();
+        }, 750);
+        void pollReceiverEvents();
+      } catch {
+        setPhase('pair');
+        setErrorMsg('Could not reach the server. Check your internet connection.');
+      }
+    },
+    [caps.browserName, caps.osName, codeInput, deviceName, pollReceiverEvents, stopPolling, tokenInput],
+  );
 
   const disconnect = useCallback(() => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'receiver:leave' }));
-      wsRef.current.close();
+    stopPolling();
+    const creds = sessionCredsRef.current;
+    sessionCredsRef.current = null;
+    if (creds) {
+      void fetch('/api/receiver/leave', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(creds),
+      }).catch(() => {});
     }
-    wsRef.current = null;
     teardownPeer();
     setPhase('pair');
     setErrorMsg(null);
-  }, [teardownPeer]);
+  }, [stopPolling, teardownPeer]);
 
   useEffect(() => {
     return () => {
-      wsRef.current?.close();
+      stopPolling();
+      const creds = sessionCredsRef.current;
+      sessionCredsRef.current = null;
+      if (creds) {
+        void fetch('/api/receiver/leave', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(creds),
+        }).catch(() => {});
+      }
       teardownPeer();
       if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
         void audioCtxRef.current.close();
       }
     };
-  }, [teardownPeer]);
+  }, [stopPolling, teardownPeer]);
 
   const toggleFullscreen = async () => {
     try {
@@ -440,82 +494,112 @@ export function MobileReceiver({
   );
 
   return (
-    <div ref={containerRef} className="min-h-screen bg-[#09090B] text-zinc-100 flex flex-col">
+    <div ref={containerRef} className="min-h-screen nb-backdrop text-[#111111] flex flex-col">
       <audio ref={audioElRef} autoPlay playsInline className="hidden" />
 
-      <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 flex items-center justify-between border-b border-white/[0.08] bg-[#09090B]/85 backdrop-blur-md">
-        <div className="flex items-center gap-2">
+      <header className="sticky top-0 z-30 h-16 px-4 sm:px-6 flex items-center justify-between border-b-[2.5px] border-[#111111] bg-[#FAF9F5]">
+        <div className="flex items-center gap-3">
           <button
             type="button"
             onClick={() => {
               disconnect();
               onExitToHost();
             }}
-            className="min-h-[40px] min-w-[40px] -ml-2 flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-100"
+            className="nb-btn w-10 h-10 bg-white text-[#111111] flex items-center justify-center"
             aria-label="Back"
           >
-            <ArrowLeft className="w-4 h-4" />
+            <ArrowLeft className="w-4 h-4" strokeWidth={2.5} />
           </button>
-          <span className="font-display font-semibold text-base text-zinc-50">SoundLink</span>
+          <span className="font-display font-extrabold text-lg tracking-tight text-[#111111]">
+            SoundLink
+          </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-2">
           {caps.hasFullscreen && phase === 'connected' && (
             <button
               type="button"
               onClick={toggleFullscreen}
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-zinc-300 hover:bg-white/[0.06]"
+              className="nb-btn w-10 h-10 bg-white text-[#111111] flex items-center justify-center"
               aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
             >
               {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
             </button>
           )}
-          {phase === 'connected' && (
+          {phase === 'connected' ? (
             <button
               type="button"
               onClick={disconnect}
-              className="min-h-[38px] px-3 rounded-lg border border-white/12 text-xs font-medium text-zinc-200 hover:border-red-500/40 hover:text-red-200 inline-flex items-center gap-1.5"
+              className="nb-btn min-h-[40px] px-3 bg-[#FF4F87] text-[#111111] text-xs font-bold inline-flex items-center gap-1.5"
             >
               <PhoneOff className="w-3.5 h-3.5" />
               Disconnect
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowScanner(true)}
+              className="nb-btn w-10 h-10 bg-[#8C6BFF] text-[#111111] flex items-center justify-center"
+              aria-label="Scan QR Code"
+            >
+              <QrCode className="w-4 h-4" strokeWidth={2.5} />
             </button>
           )}
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-md mx-auto px-4 py-8 flex flex-col justify-center">
+      <main className="flex-1 w-full max-w-md mx-auto px-5 py-8 flex flex-col justify-center">
         {(phase === 'pair' || phase === 'declined' || phase === 'disconnected') && (
-          <div className="glass-panel rounded-2xl p-6 space-y-5">
-            <div className="space-y-1 text-center">
-              <h1 className="font-display text-2xl font-semibold text-zinc-50">
-                Connect to Laptop
+          <div className="space-y-6">
+            {/* Reference-style bold two-line display headline */}
+            <div className="space-y-2">
+              <h1 className="font-display font-extrabold text-[42px] leading-[0.98] tracking-[-0.03em] text-[#111111]">
+                Listen live.
+                <br />
+                Everywhere.
               </h1>
-              <p className="text-sm text-zinc-400">
-                Enter the 6-digit code shown on your laptop.
+              <p className="text-sm font-medium text-[#111111]/65">
+                Type the 6-digit code from your laptop or scan the QR.
               </p>
             </div>
 
+            {/* Signature reference input row: # code box + yellow square button */}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 void connectWithCode();
               }}
-              className="space-y-4"
+              className="space-y-3.5"
             >
-              <input
-                type="text"
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                maxLength={6}
-                value={codeInput}
-                onChange={(e) => {
-                  setCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6));
-                  if (tokenInput) setTokenInput('');
-                }}
-                placeholder="000000"
-                aria-label="6-digit pairing code"
-                className="w-full h-14 rounded-xl bg-black/50 border border-white/12 px-4 text-center font-mono tabular-nums text-3xl tracking-[0.26em] text-zinc-50 placeholder:text-zinc-700 focus:border-lime-400/70 focus:outline-none"
-              />
+              <div className="flex items-stretch gap-2.5">
+                <div className="flex-1 h-14 rounded-2xl bg-white border-[2.5px] border-[#111111] shadow-[3px_3px_0_#111111] px-4 flex items-center gap-2.5">
+                  <span className="font-display font-extrabold text-xl text-[#111111] select-none">
+                    #
+                  </span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    value={codeInput}
+                    onChange={(e) => {
+                      setCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6));
+                      if (tokenInput) setTokenInput('');
+                    }}
+                    placeholder="000000"
+                    aria-label="6-digit pairing code"
+                    className="w-full bg-transparent font-mono tabular-nums font-bold text-2xl tracking-[0.2em] text-[#111111] placeholder:text-[#111111]/25 focus:outline-none"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={codeInput.length !== 6}
+                  aria-label="Connect"
+                  className="nb-btn h-14 px-5 bg-[#FFD426] text-[#111111] font-display font-extrabold text-sm shrink-0"
+                >
+                  Go
+                </button>
+              </div>
 
               <input
                 type="text"
@@ -524,151 +608,206 @@ export function MobileReceiver({
                 onChange={(e) => setDeviceName(e.target.value)}
                 placeholder="Phone name"
                 aria-label="Phone name"
-                className="w-full h-11 rounded-xl bg-black/40 border border-white/12 px-3.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-lime-400/70 focus:outline-none"
+                className="w-full h-11 rounded-xl bg-white border-2 border-[#111111] shadow-[2px_2px_0_#111111] px-3.5 text-sm font-bold text-[#111111] placeholder:text-[#111111]/35 focus:outline-none"
               />
 
               {errorMsg && (
-                <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-200 text-center">
+                <div className="p-3 rounded-xl bg-[#FF4F87]/25 border-2 border-[#111111] text-xs font-bold text-[#111111] text-center">
                   {errorMsg}
                 </div>
               )}
-
-              <button
-                type="submit"
-                disabled={codeInput.length !== 6}
-                className="w-full h-12 rounded-xl bg-lime-400 text-zinc-950 font-semibold text-sm hover:bg-lime-300 disabled:opacity-40 transition-colors"
-              >
-                Connect
-              </button>
             </form>
 
-            <div className="flex items-center gap-3 text-xs text-zinc-600">
-              <div className="flex-1 h-px bg-white/[0.08]" />
-              <span>or</span>
-              <div className="flex-1 h-px bg-white/[0.08]" />
-            </div>
+            {/* Quick action folder cards */}
+            <div className="pt-1 space-y-3">
+              <p className="font-display text-sm font-extrabold text-[#111111]">Quick connect</p>
+              <button
+                type="button"
+                onClick={() => setShowScanner(true)}
+                className="w-full text-left"
+              >
+                <span className="nb-folder-tab bg-[#8C6BFF]" aria-hidden="true" />
+                <div className="nb-card p-4 flex items-center gap-3.5 hover:-translate-x-0.5 hover:-translate-y-0.5 transition-transform">
+                  <span className="nb-icon-tile w-12 h-12 bg-[#8C6BFF]">
+                    <QrCode className="w-6 h-6" strokeWidth={2.25} />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="font-display text-base font-extrabold text-[#111111]">
+                      Scan QR Code
+                    </p>
+                    <p className="text-xs font-medium text-[#111111]/60">
+                      Open camera or pick a screenshot
+                    </p>
+                  </div>
+                </div>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => setShowScanner(true)}
-              className="w-full h-12 rounded-xl border border-white/15 bg-white/[0.04] hover:bg-white/[0.08] text-zinc-100 font-medium text-sm inline-flex items-center justify-center gap-2 transition-colors"
-            >
-              <QrCode className="w-4 h-4 text-lime-400" />
-              Scan QR Code
-            </button>
+              <button
+                type="button"
+                onClick={() => setShowHelp((v) => !v)}
+                className="nb-btn w-full min-h-[44px] px-4 py-2.5 bg-[#FFE48C] text-[#111111] text-xs font-bold text-left flex items-center justify-between gap-2"
+              >
+                <span>Bluetooth or USB cable not working? Tap for alerts &amp; fix</span>
+                <span className="font-mono text-sm shrink-0">{showHelp ? '−' : '+'}</span>
+              </button>
+
+              {showHelp && (
+                <div className="nb-card bg-white p-4 space-y-3 text-xs text-[#111111]">
+                  <div className="p-3 rounded-xl bg-[#FF4F87]/15 border-2 border-[#111111] space-y-1">
+                    <p className="font-display font-extrabold">Bluetooth warning</p>
+                    <p className="font-medium leading-relaxed">
+                      Browsers cannot stream audio through the Web Bluetooth API (ignore API key or
+                      Bluetooth permission prompts). Pair your speaker in your phone&apos;s normal{' '}
+                      <span className="font-bold">Settings → Bluetooth</span>, then enter the
+                      6-digit code above.
+                    </p>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-[#FFE48C]/60 border-2 border-[#111111] space-y-1">
+                    <p className="font-display font-extrabold">Two phones connected by USB cable</p>
+                    <p className="font-medium leading-relaxed">
+                      A phone-to-phone cable only charges or transfers files — it cannot send live
+                      audio. Connect both devices to the same Wi-Fi or Hotspot and use the 6-digit
+                      code.
+                    </p>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-[#B6E623]/30 border-2 border-[#111111] space-y-1">
+                    <p className="font-display font-extrabold">Android / PC USB mode alert</p>
+                    <p className="font-medium leading-relaxed">
+                      Turn <span className="font-bold">USB Tethering ON</span> (not Charging only)
+                      for a faster wired network link. Enable{' '}
+                      <span className="font-bold">USB Debugging</span> in Developer Options only if
+                      you use a native desktop helper tool (such as scrcpy or sndcpy).
+                    </p>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         )}
 
         {(phase === 'connecting' || phase === 'waiting-approval') && (
-          <div className="glass-panel rounded-2xl p-8 text-center space-y-4">
-            <div className="w-11 h-11 mx-auto rounded-full bg-lime-400/10 flex items-center justify-center">
-              <Radio className="w-5 h-5 text-lime-400 animate-pulse" />
+          <div>
+            <span className="nb-folder-tab bg-[#FFD426]" aria-hidden="true" />
+            <div className="nb-card p-8 text-center space-y-4">
+              <div className="nb-icon-tile w-14 h-14 mx-auto bg-[#FFD426]">
+                <Radio className="w-7 h-7 animate-pulse" strokeWidth={2.25} />
+              </div>
+              <div className="space-y-1">
+                <h1 className="font-display text-2xl font-extrabold text-[#111111]">
+                  {phase === 'connecting' ? 'Connecting…' : 'Waiting for approval'}
+                </h1>
+                <p className="text-sm font-medium text-[#111111]/65">
+                  {phase === 'connecting'
+                    ? 'Checking your pairing code.'
+                    : `Tap “Allow” on ${hostName || 'your laptop'}.`}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={disconnect}
+                className="nb-btn min-h-[42px] px-5 py-2 bg-white text-[#111111] text-xs font-bold"
+              >
+                Cancel
+              </button>
             </div>
-            <div className="space-y-1">
-              <h1 className="font-display text-xl font-semibold text-zinc-50">
-                {phase === 'connecting' ? 'Connecting…' : 'Waiting for approval'}
-              </h1>
-              <p className="text-sm text-zinc-400">
-                {phase === 'connecting'
-                  ? 'Checking your pairing code.'
-                  : `Tap “Allow” on ${hostName || 'your laptop'}.`}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={disconnect}
-              className="min-h-[40px] px-4 py-2 rounded-lg border border-white/12 text-xs font-medium text-zinc-300"
-            >
-              Cancel
-            </button>
           </div>
         )}
 
         {phase === 'connected' && (
           <div className="space-y-6">
-            <div className="text-center space-y-1">
-              <p className="text-xs text-lime-400 font-medium">
+            <div className="space-y-1">
+              <p className="text-xs font-bold text-[#178A35]">
                 Connected to {hostName || 'Laptop'}
               </p>
-              <h1 className="font-display text-3xl font-semibold text-zinc-50">
+              <h1 className="font-display font-extrabold text-4xl leading-tight tracking-[-0.03em] text-[#111111]">
                 {hasRemoteAudio && hostStreaming ? 'Listening Live' : 'Ready to Play'}
               </h1>
             </div>
 
-            <div className="glass-panel rounded-2xl p-5 space-y-4">
-              <AudioVisualizer
-                analyser={analyserNode}
-                active={hasRemoteAudio && audioUnlocked && hostStreaming}
-                height={136}
-                barCount={36}
-                idleLabel={
-                  !audioUnlocked
-                    ? 'Tap Enable Sound below'
-                    : 'Waiting for laptop to start streaming'
-                }
-              />
+            <div>
+              <span className="nb-folder-tab bg-[#26D052]" aria-hidden="true" />
+              <div className="nb-card p-5 space-y-4">
+                <AudioVisualizer
+                  analyser={analyserNode}
+                  active={hasRemoteAudio && audioUnlocked && hostStreaming}
+                  height={136}
+                  barCount={36}
+                  idleLabel={
+                    !audioUnlocked
+                      ? 'Tap Enable Sound below'
+                      : 'Waiting for laptop to start streaming'
+                  }
+                />
 
-              {!audioUnlocked && (
-                <button
-                  type="button"
-                  onClick={unlockAudio}
-                  className="w-full h-12 rounded-xl bg-lime-400 text-zinc-950 font-semibold text-sm hover:bg-lime-300"
-                >
-                  Enable Sound
-                </button>
-              )}
-            </div>
-
-            <div className="glass-panel rounded-2xl p-5 space-y-5">
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
+                {!audioUnlocked && (
                   <button
                     type="button"
-                    onClick={() => {
-                      void unlockAudio();
-                      setLocalMuted((m) => !m);
-                    }}
-                    className="inline-flex items-center gap-2 text-sm font-medium text-zinc-100"
+                    onClick={unlockAudio}
+                    className="nb-btn w-full h-12 bg-[#FFD426] text-[#111111] font-display font-extrabold text-sm"
                   >
-                    {localMuted || masterMuted ? (
-                      <VolumeX className="w-4 h-4 text-zinc-500" />
-                    ) : (
-                      <Volume2 className="w-4 h-4 text-lime-400" />
-                    )}
-                    Volume
+                    Enable Sound
                   </button>
-                  <span className="font-mono tabular-nums text-xs text-zinc-300">{effectivePct}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={1.5}
-                  step={0.01}
-                  value={localVolume}
-                  onChange={(e) => {
-                    void unlockAudio();
-                    setLocalVolume(Number(e.target.value));
-                  }}
-                  aria-label="Volume"
-                  className="soundlink-slider"
-                />
+                )}
               </div>
+            </div>
 
-              <div className="space-y-1.5 border-t border-white/[0.06] pt-4">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-zinc-400">Timing adjustment</span>
-                  <span className="font-mono tabular-nums text-zinc-400">{syncOffsetMs} ms</span>
+            <div>
+              <span className="nb-folder-tab bg-[#B6E623]" aria-hidden="true" />
+              <div className="nb-card p-5 space-y-5">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void unlockAudio();
+                        setLocalMuted((m) => !m);
+                      }}
+                      className="inline-flex items-center gap-2 text-sm font-bold text-[#111111]"
+                    >
+                      {localMuted || masterMuted ? (
+                        <VolumeX className="w-4 h-4 text-[#111111]/45" />
+                      ) : (
+                        <Volume2 className="w-4 h-4 text-[#111111]" />
+                      )}
+                      Volume
+                    </button>
+                    <span className="font-mono tabular-nums text-xs font-bold text-[#111111]">
+                      {effectivePct}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1.5}
+                    step={0.01}
+                    value={localVolume}
+                    onChange={(e) => {
+                      void unlockAudio();
+                      setLocalVolume(Number(e.target.value));
+                    }}
+                    aria-label="Volume"
+                    className="soundlink-slider"
+                  />
                 </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={500}
-                  step={5}
-                  value={syncOffsetMs}
-                  onChange={(e) => setSyncOffsetMs(Number(e.target.value))}
-                  aria-label="Timing adjustment"
-                  className="soundlink-slider"
-                />
+
+                <div className="space-y-1.5 border-t-2 border-[#111111]/10 pt-4">
+                  <div className="flex items-center justify-between text-xs font-bold">
+                    <span className="text-[#111111]/70">Timing adjustment</span>
+                    <span className="font-mono tabular-nums text-[#111111]">{syncOffsetMs} ms</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={500}
+                    step={5}
+                    value={syncOffsetMs}
+                    onChange={(e) => setSyncOffsetMs(Number(e.target.value))}
+                    aria-label="Timing adjustment"
+                    className="soundlink-slider"
+                  />
+                </div>
               </div>
             </div>
           </div>

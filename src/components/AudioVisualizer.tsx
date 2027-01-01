@@ -57,6 +57,8 @@ export function AudioVisualizer({
         analyser.getByteFrequencyData(freqData);
       }
 
+      const barColors = ['#26D052', '#B6E623', '#FFD426', '#8C6BFF', '#FF4F87'];
+
       let totalEnergy = 0;
       for (let i = 0; i < barCount; i++) {
         let normalized = 0;
@@ -79,27 +81,29 @@ export function AudioVisualizer({
           totalEnergy += normalized;
         }
 
-        const minBarH = 2.5 * dpr;
-        const barH = Math.max(minBarH, normalized * targetH * 0.88);
+        const minBarH = 5 * dpr;
+        const barH = Math.max(minBarH, normalized * targetH * 0.84);
         const x = i * (barWidth + gap);
         const y = midY - barH / 2;
+        const radius = Math.min(barWidth / 2, 4 * dpr);
 
-        if (normalized > 0.04) {
-          const alpha = 0.45 + Math.min(0.55, normalized * 0.75);
-          ctx.fillStyle = `rgba(163, 230, 53, ${alpha.toFixed(3)})`;
-        } else {
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
-        }
-
-        const radius = Math.min(barWidth / 2, 3 * dpr);
         ctx.beginPath();
         ctx.roundRect(x, y, barWidth, barH, radius);
-        ctx.fill();
+        if (normalized > 0.04) {
+          ctx.fillStyle = barColors[Math.floor((i / barCount) * barColors.length) % barColors.length];
+          ctx.fill();
+          ctx.lineWidth = Math.max(1, 1.2 * dpr);
+          ctx.strokeStyle = '#111111';
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = 'rgba(17, 17, 17, 0.14)';
+          ctx.fill();
+        }
       }
 
       if (active && totalEnergy < 0.01 && !compact) {
-        ctx.fillStyle = 'rgba(161, 161, 170, 0.75)';
-        ctx.font = `${11 * dpr}px "DM Sans", system-ui, sans-serif`;
+        ctx.fillStyle = 'rgba(17, 17, 17, 0.65)';
+        ctx.font = `600 ${11 * dpr}px "DM Sans", system-ui, sans-serif`;
         ctx.textAlign = 'center';
         ctx.fillText('Waiting for audio energy', targetW / 2, targetH - 8 * dpr);
       }
@@ -122,15 +126,18 @@ export function AudioVisualizer({
   }, [analyser, active, barCount, compact]);
 
   return (
-    <div className="relative w-full" style={{ height }}>
+    <div
+      className="relative w-full rounded-xl border-2 border-[#111111] bg-[#FAF9F5] px-3 py-2"
+      style={{ height }}
+    >
       <canvas
         ref={canvasRef}
         className="w-full h-full block"
         aria-label={active ? 'Live audio frequency spectrum' : idleLabel}
       />
       {!active && (
-        <div className="pointer-events-none absolute inset-0 flex items-end justify-center pb-2">
-          <span className="text-xs text-zinc-500">{idleLabel}</span>
+        <div className="pointer-events-none absolute inset-0 flex items-end justify-center pb-2.5">
+          <span className="text-xs font-medium text-[#111111]/60">{idleLabel}</span>
         </div>
       )}
     </div>
