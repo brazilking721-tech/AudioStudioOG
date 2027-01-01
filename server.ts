@@ -359,6 +359,16 @@ const wss = new WebSocketServer({
   maxPayload: WS_MAX_PAYLOAD,
 });
 
+// Keep WebSockets alive through Cloud Run and HTTPS reverse proxies
+const heartbeatTimer = setInterval(() => {
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.ping();
+    }
+  }
+}, 20_000);
+heartbeatTimer.unref();
+
 wss.on('connection', (ws, req) => {
   const forwardedFor = req.headers['x-forwarded-for'];
   const ip =

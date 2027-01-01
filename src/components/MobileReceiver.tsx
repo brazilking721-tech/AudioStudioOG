@@ -4,23 +4,21 @@ import {
   Maximize2,
   Minimize2,
   PhoneOff,
+  QrCode,
   Radio,
-  Smartphone,
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { QrScannerModal } from './QrScannerModal';
 import { detectDeviceCapabilities, getShortDeviceName } from '../audio/capabilities';
 import {
-  readPeerStats,
   sendDataChannelMessage,
   tuneOpusSdp,
-  type StatsSnapshotState,
 } from '../audio/webrtcEngine';
 import {
   QUALITY_PRESETS,
   type DataChannelMessage,
   type IceServerConfig,
-  type PeerTelemetry,
   type QualityMode,
   type ServerToClientMessage,
 } from '../types/protocol';
@@ -40,21 +38,6 @@ type ReceiverPhase =
   | 'declined'
   | 'disconnected';
 
-const EMPTY_TELEMETRY: PeerTelemetry = {
-  connectionState: 'new',
-  iceConnectionState: 'new',
-  rttMs: null,
-  jitterMs: null,
-  bitrateKbps: null,
-  packetsLost: null,
-  packetsReceivedOrSent: null,
-  codec: null,
-  candidateType: null,
-  clockOffsetMs: null,
-  dcOpen: false,
-  updatedAt: 0,
-};
-
 export function MobileReceiver({
   initialCode = '',
   initialToken = '',
@@ -67,9 +50,7 @@ export function MobileReceiver({
   const [deviceName, setDeviceName] = useState(() => getShortDeviceName());
   const [hostName, setHostName] = useState('');
   const [hostStreaming, setHostStreaming] = useState(false);
-  const [sourceLabel, setSourceLabel] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [statusNote, setStatusNote] = useState<string | null>(null);
 
   const [localVolume, setLocalVolume] = useState(1);
   const [localMuted, setLocalMuted] = useState(false);
@@ -81,7 +62,7 @@ export function MobileReceiver({
   const [audioUnlocked, setAudioUnlocked] = useState(false);
   const [hasRemoteAudio, setHasRemoteAudio] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [telemetry, setTelemetry] = useState<PeerTelemetry>(EMPTY_TELEMETRY);
+  const [showScanner, setShowScanner] = useState(false);
   const [analyserNode, setAnalyserNode] = useState<AnalyserNode | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -93,11 +74,8 @@ export function MobileReceiver({
   const gainNodeRef = useRef<GainNode | null>(null);
   const delayNodeRef = useRef<DelayNode | null>(null);
   const streamSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
-  const analyserRef = useRef<AnalyserNode | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
-  const statsStateRef = useRef<StatsSnapshotState>({ prevBytes: 0, prevTimestamp: 0 });
   const qualityModeRef = useRef<QualityMode>('balanced');
-  const autoJoinedRef = useRef(false);
   const iceConfigRef = useRef<IceServerConfig>({
     iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
     hasTurn: false,
@@ -105,18 +83,14 @@ export function MobileReceiver({
 
   qualityModeRef.current = qualityMode;
 
-  // Keep effective gain synced to Web Audio GainNode
   useEffect(() => {
-    const effective = localMuted || masterMuted ? 0 : Math.max(0, Math.min(1.5, localVolume * masterVolume));
+    const effective =
+      localMuted || masterMuted ? 0 : Math.max(0, Math.min(1.5, localVolume * masterVolume));
     if (gainNodeRef.current && audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
       gainNodeRef.current.gain.setTargetAtTime(effective, audioCtxRef.current.currentTime, 0.025);
-    } else if (audioElRef.current) {
-      audioElRef.current.volume = Math.min(1, effective);
-      audioElRef.current.muted = effective === 0;
     }
   }, [localVolume, localMuted, masterVolume, masterMuted]);
 
-  // Keep sync delay node updated (0 - 500 ms)
   useEffect(() => {
     if (delayNodeRef.current && audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
       const clampedSec = Math.max(0, Math.min(0.5, syncOffsetMs / 1000));
@@ -124,93 +98,83 @@ export function MobileReceiver({
     }
   }, [syncOffsetMs]);
 
-  // Load ICE configuration
   useEffect(() => {
     fetch('/api/ice-config')
       .then((res) => res.json())
       .then((data: IceServerConfig) => {
-        if (data?.iceServers?.length) {
-          iceConfigRef.current = data;
-        }
+        if (data?.iceServers?.length) iceConfigRef.current = data;
       })
-      .catch(() => {
-        // Fallback STUN already set
-      });
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
-    const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
-    };
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  const ensurePlaybackGraph = useCallback(async (stream: MediaStream | null) => {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const ensurePlaybackGraph = useCallback(
+    async (stream: MediaStream | null) => {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
-    if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
-      const ctx = new AudioCtx({ latencyHint: 'interactive' });
-      const delay = ctx.createDelay(0.5);
-      delay.delayTime.value = Math.max(0, Math.min(0.5, syncOffsetMs / 1000));
-      const gain = ctx.createGain();
-      const effective = localMuted || masterMuted ? 0 : Math.min(1.5, localVolume * masterVolume);
-      gain.gain.value = effective;
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 512;
-      analyser.smoothingTimeConstant = 0.78;
+      if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+        const ctx = new AudioCtx({ latencyHint: 'interactive' });
+        const delay = ctx.createDelay(0.5);
+        delay.delayTime.value = Math.max(0, Math.min(0.5, syncOffsetMs / 1000));
+        const gain = ctx.createGain();
+        const effective = localMuted || masterMuted ? 0 : Math.min(1.5, localVolume * masterVolume);
+        gain.gain.value = effective;
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 512;
+        analyser.smoothingTimeConstant = 0.78;
 
-      delay.connect(gain);
-      gain.connect(analyser);
-      analyser.connect(ctx.destination);
+        delay.connect(gain);
+        gain.connect(analyser);
+        analyser.connect(ctx.destination);
 
-      audioCtxRef.current = ctx;
-      delayNodeRef.current = delay;
-      gainNodeRef.current = gain;
-      analyserRef.current = analyser;
-      setAnalyserNode(analyser);
-    }
-
-    const ctx = audioCtxRef.current;
-    if (ctx.state === 'suspended') {
-      try {
-        await ctx.resume();
-      } catch {
-        setAudioUnlocked(false);
+        audioCtxRef.current = ctx;
+        delayNodeRef.current = delay;
+        gainNodeRef.current = gain;
+        setAnalyserNode(analyser);
       }
-    }
-    if (ctx.state === 'running') {
-      setAudioUnlocked(true);
-    }
 
-    if (stream && delayNodeRef.current) {
-      if (streamSourceRef.current) {
+      const ctx = audioCtxRef.current;
+      if (ctx.state === 'suspended') {
         try {
-          streamSourceRef.current.disconnect();
+          await ctx.resume();
+        } catch {
+          setAudioUnlocked(false);
+        }
+      }
+      if (ctx.state === 'running') setAudioUnlocked(true);
+
+      if (stream && delayNodeRef.current) {
+        if (streamSourceRef.current) {
+          try {
+            streamSourceRef.current.disconnect();
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          const src = ctx.createMediaStreamSource(stream);
+          src.connect(delayNodeRef.current);
+          streamSourceRef.current = src;
         } catch {
           // ignore
         }
-      }
-      try {
-        const src = ctx.createMediaStreamSource(stream);
-        src.connect(delayNodeRef.current);
-        streamSourceRef.current = src;
-      } catch {
-        // Fallback handled by <audio> element
-      }
 
-      // Attach stream muted to hidden <audio> to satisfy WebRTC Chromium audio pipeline bugs
-      if (audioElRef.current) {
-        audioElRef.current.srcObject = stream;
-        audioElRef.current.muted = true;
-        audioElRef.current.play().catch(() => {
-          // Needs user gesture
-        });
+        if (audioElRef.current) {
+          audioElRef.current.srcObject = stream;
+          audioElRef.current.muted = true;
+          audioElRef.current.play().catch(() => {});
+        }
       }
-    }
-  }, [localMuted, localVolume, masterMuted, masterVolume, syncOffsetMs]);
+    },
+    [localMuted, localVolume, masterMuted, masterVolume, syncOffsetMs],
+  );
 
   const unlockAudio = useCallback(async () => {
     await ensurePlaybackGraph(remoteStreamRef.current);
@@ -218,34 +182,18 @@ export function MobileReceiver({
   }, [ensurePlaybackGraph]);
 
   const teardownPeer = useCallback(() => {
-    if (dcRef.current) {
-      try {
-        dcRef.current.close();
-      } catch {
-        // ignore
-      }
-      dcRef.current = null;
+    dcRef.current?.close();
+    dcRef.current = null;
+    pcRef.current?.close();
+    pcRef.current = null;
+    try {
+      streamSourceRef.current?.disconnect();
+    } catch {
+      // ignore
     }
-    if (pcRef.current) {
-      try {
-        pcRef.current.close();
-      } catch {
-        // ignore
-      }
-      pcRef.current = null;
-    }
-    if (streamSourceRef.current) {
-      try {
-        streamSourceRef.current.disconnect();
-      } catch {
-        // ignore
-      }
-      streamSourceRef.current = null;
-    }
+    streamSourceRef.current = null;
     remoteStreamRef.current = null;
     setHasRemoteAudio(false);
-    statsStateRef.current = { prevBytes: 0, prevTimestamp: 0 };
-    setTelemetry(EMPTY_TELEMETRY);
   }, []);
 
   const applyJitterBufferTarget = useCallback((pc: RTCPeerConnection, mode: QualityMode) => {
@@ -256,7 +204,7 @@ export function MobileReceiver({
         try {
           r.jitterBufferTarget = targetMs;
         } catch {
-          // unsupported value
+          // ignore
         }
       }
     });
@@ -280,19 +228,6 @@ export function MobileReceiver({
         }
       };
 
-      pc.onconnectionstatechange = () => {
-        setTelemetry((prev) => ({
-          ...prev,
-          connectionState: pc.connectionState,
-          iceConnectionState: pc.iceConnectionState,
-        }));
-        if (pc.connectionState === 'connected') {
-          setStatusNote(null);
-        } else if (pc.connectionState === 'disconnected') {
-          setStatusNote('Network interrupted — waiting for automatic recovery…');
-        }
-      };
-
       pc.ontrack = (event) => {
         const stream = event.streams[0] || new MediaStream([event.track]);
         remoteStreamRef.current = stream;
@@ -304,16 +239,11 @@ export function MobileReceiver({
       pc.ondatachannel = (event) => {
         const channel = event.channel;
         dcRef.current = channel;
-
         channel.onopen = () => {
-          setTelemetry((prev) => ({ ...prev, dcOpen: true }));
           sendDataChannelMessage(channel, {
             type: 'receiver:name',
             deviceName: deviceName.trim() || getShortDeviceName(),
           });
-        };
-        channel.onclose = () => {
-          setTelemetry((prev) => ({ ...prev, dcOpen: false }));
         };
         channel.onmessage = (msgEv) => {
           try {
@@ -338,7 +268,7 @@ export function MobileReceiver({
               }
             }
           } catch {
-            // ignore malformed data channel messages
+            // ignore
           }
         };
       };
@@ -348,208 +278,132 @@ export function MobileReceiver({
     [applyJitterBufferTarget, deviceName, ensurePlaybackGraph, teardownPeer],
   );
 
-  // Poll real WebRTC inbound stats while connected
-  useEffect(() => {
-    if (phase !== 'connected') return;
-    const timer = window.setInterval(async () => {
-      const pc = pcRef.current;
-      if (!pc || pc.connectionState === 'closed') return;
-      try {
-        const { telemetry: partial, nextState } = await readPeerStats(
-          pc,
-          'inbound',
-          statsStateRef.current,
-        );
-        statsStateRef.current = nextState;
-        setTelemetry((prev) => ({
-          ...prev,
-          ...partial,
-          dcOpen: dcRef.current?.readyState === 'open',
-        }));
-
-        sendDataChannelMessage(dcRef.current, {
-          type: 'receiver:telemetry',
-          rttMs: partial.rttMs ?? null,
-          jitterMs: partial.jitterMs ?? null,
-          packetsLost: partial.packetsLost ?? null,
-          bitrateKbps: partial.bitrateKbps ?? null,
-          codec: partial.codec ?? null,
-          candidateType: partial.candidateType ?? null,
-          audioPlaying: Boolean(audioCtxRef.current?.state === 'running' && remoteStreamRef.current),
-        });
-      } catch {
-        // ignore transient stats error
-      }
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [phase]);
-
-  const connectWithCode = useCallback(
-    async (rawCode?: string, rawToken?: string) => {
-      const cleanCode = (rawCode ?? codeInput).replace(/\D/g, '').slice(0, 6);
-      if (cleanCode.length !== 6) {
-        setErrorMsg('Enter the 6-digit pairing code shown on the laptop.');
-        return;
-      }
-
-      setErrorMsg(null);
-      setStatusNote(null);
-      setPhase('connecting');
-
-      // Unlock audio context immediately on explicit user tap when possible
-      if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
-        audioCtxRef.current.resume().catch(() => {});
-      }
-
-      try {
-        const validateRes = await fetch(`/api/pair/validate?code=${encodeURIComponent(cleanCode)}`);
-        const validateData = await validateRes.json();
-        if (!validateRes.ok || !validateData.valid) {
-          setPhase('pair');
-          setErrorMsg(validateData.reason || 'Pairing code is invalid or expired.');
-          return;
-        }
-        setHostName(validateData.hostName || 'Laptop Transmitter');
-      } catch {
-        setPhase('pair');
-        setErrorMsg('Could not reach signaling server.');
-        return;
-      }
-
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-      }
-
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-      wsRef.current = ws;
-
-      ws.onopen = () => {
-        ws.send(
-          JSON.stringify({
-            type: 'receiver:join',
-            pairingCode: cleanCode,
-            pairingToken: (rawToken ?? tokenInput) || undefined,
-            deviceName: deviceName.trim() || getShortDeviceName(),
-            userAgentSummary: `${caps.osName} · ${caps.browserName.replace('Google ', '').replace('Microsoft ', '')}`,
-          }),
-        );
-      };
-
-      ws.onmessage = async (event) => {
-        let msg: ServerToClientMessage;
-        try {
-          msg = JSON.parse(String(event.data)) as ServerToClientMessage;
-        } catch {
-          return;
-        }
-
-        switch (msg.type) {
-          case 'receiver:waiting':
-            setHostName(msg.hostName);
-            setPhase('waiting-approval');
-            break;
-
-          case 'receiver:approved': {
-            setHostName(msg.hostName);
-            setHostStreaming(msg.streaming);
-            setSourceLabel(msg.sourceLabel);
-            setPhase('connected');
-            setupPeerConnection(ws);
-            break;
-          }
-
-          case 'receiver:declined':
-            setPhase('declined');
-            setErrorMsg(msg.reason);
-            teardownPeer();
-            ws.close();
-            break;
-
-          case 'receiver:kicked':
-            setPhase('disconnected');
-            setErrorMsg(msg.reason);
-            teardownPeer();
-            ws.close();
-            break;
-
-          case 'receiver:host-status':
-            setHostStreaming(msg.streaming);
-            setSourceLabel(msg.sourceLabel);
-            break;
-
-          case 'receiver:host-disconnected':
-            setPhase('disconnected');
-            setErrorMsg('The laptop stopped its SoundLink session.');
-            teardownPeer();
-            ws.close();
-            break;
-
-          case 'signal:relay': {
-            const pc = pcRef.current ?? setupPeerConnection(ws);
-            if (msg.payload.kind === 'offer' && msg.payload.sdp) {
-              await pc.setRemoteDescription(msg.payload.sdp);
-              const rawAnswer = await pc.createAnswer();
-              const tunedSdp = rawAnswer.sdp
-                ? tuneOpusSdp(rawAnswer.sdp, qualityModeRef.current)
-                : rawAnswer.sdp;
-              await pc.setLocalDescription({ type: rawAnswer.type, sdp: tunedSdp });
-              ws.send(
-                JSON.stringify({
-                  type: 'signal:relay',
-                  targetId: 'host',
-                  payload: { kind: 'answer', sdp: pc.localDescription },
-                }),
-              );
-              applyJitterBufferTarget(pc, qualityModeRef.current);
-            } else if (msg.payload.kind === 'ice-candidate' && msg.payload.candidate) {
-              try {
-                await pc.addIceCandidate(msg.payload.candidate);
-              } catch {
-                // Ignore stale candidates
-              }
-            }
-            break;
-          }
-
-          case 'error':
-            setErrorMsg(msg.message);
-            break;
-        }
-      };
-
-      ws.onclose = () => {
-        setPhase((current) =>
-          current === 'connected' || current === 'waiting-approval'
-            ? 'disconnected'
-            : current,
-        );
-      };
-    },
-    [
-      applyJitterBufferTarget,
-      caps.browserName,
-      caps.osName,
-      codeInput,
-      deviceName,
-      setupPeerConnection,
-      teardownPeer,
-      tokenInput,
-    ],
-  );
-
-  // Auto-populate code from QR link, wait for user tap to approve/connect (security)
-  useEffect(() => {
-    if (initialCode && !autoJoinedRef.current) {
-      autoJoinedRef.current = true;
-      setCodeInput(initialCode.replace(/\D/g, '').slice(0, 6));
-      setTokenInput(initialToken);
+  const connectWithCode = useCallback(async (overrideCode?: string, overrideToken?: string) => {
+    const cleanCode = (overrideCode ?? codeInput).replace(/\D/g, '').slice(0, 6);
+    const activeToken = overrideToken !== undefined ? overrideToken : tokenInput;
+    if (cleanCode.length !== 6) {
+      setErrorMsg('Enter the 6-digit code shown on your laptop.');
+      return;
     }
-  }, [initialCode, initialToken]);
+
+    setErrorMsg(null);
+    setPhase('connecting');
+
+    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+
+    try {
+      const res = await fetch(`/api/pair/validate?code=${encodeURIComponent(cleanCode)}`);
+      const data = await res.json();
+      if (!res.ok || !data.valid) {
+        setPhase('pair');
+        setErrorMsg(data.reason || 'Code is invalid or expired.');
+        return;
+      }
+      setHostName(data.hostName || 'Laptop');
+    } catch {
+      setPhase('pair');
+      setErrorMsg('Could not reach the server.');
+      return;
+    }
+
+    wsRef.current?.close();
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      ws.send(
+        JSON.stringify({
+          type: 'receiver:join',
+          pairingCode: cleanCode,
+          pairingToken: activeToken || undefined,
+          deviceName: deviceName.trim() || getShortDeviceName(),
+          userAgentSummary: `${caps.osName} · ${caps.browserName.replace('Google ', '').replace('Microsoft ', '')}`,
+        }),
+      );
+    };
+
+    ws.onmessage = async (event) => {
+      let msg: ServerToClientMessage;
+      try {
+        msg = JSON.parse(String(event.data)) as ServerToClientMessage;
+      } catch {
+        return;
+      }
+
+      switch (msg.type) {
+        case 'receiver:waiting':
+          setHostName(msg.hostName);
+          setPhase('waiting-approval');
+          break;
+        case 'receiver:approved':
+          setHostName(msg.hostName);
+          setHostStreaming(msg.streaming);
+          setPhase('connected');
+          setupPeerConnection(ws);
+          break;
+        case 'receiver:declined':
+          setPhase('declined');
+          setErrorMsg(msg.reason);
+          teardownPeer();
+          ws.close();
+          break;
+        case 'receiver:kicked':
+          setPhase('disconnected');
+          setErrorMsg('Disconnected by the laptop.');
+          teardownPeer();
+          ws.close();
+          break;
+        case 'receiver:host-status':
+          setHostStreaming(msg.streaming);
+          break;
+        case 'receiver:host-disconnected':
+          setPhase('disconnected');
+          setErrorMsg('The laptop closed its session.');
+          teardownPeer();
+          ws.close();
+          break;
+        case 'signal:relay': {
+          const pc = pcRef.current ?? setupPeerConnection(ws);
+          if (msg.payload.kind === 'offer' && msg.payload.sdp) {
+            await pc.setRemoteDescription(msg.payload.sdp);
+            const rawAnswer = await pc.createAnswer();
+            const tunedSdp = rawAnswer.sdp
+              ? tuneOpusSdp(rawAnswer.sdp, qualityModeRef.current)
+              : rawAnswer.sdp;
+            await pc.setLocalDescription({ type: rawAnswer.type, sdp: tunedSdp });
+            ws.send(
+              JSON.stringify({
+                type: 'signal:relay',
+                targetId: 'host',
+                payload: { kind: 'answer', sdp: pc.localDescription },
+              }),
+            );
+            applyJitterBufferTarget(pc, qualityModeRef.current);
+          } else if (msg.payload.kind === 'ice-candidate' && msg.payload.candidate) {
+            try {
+              await pc.addIceCandidate(msg.payload.candidate);
+            } catch {
+              // ignore
+            }
+          }
+          break;
+        }
+        case 'error':
+          setErrorMsg(msg.message);
+          break;
+      }
+    };
+
+    ws.onclose = () => {
+      setPhase((cur) => (cur === 'connected' || cur === 'waiting-approval' ? 'disconnected' : cur));
+    };
+  }, [applyJitterBufferTarget, caps.browserName, caps.osName, codeInput, deviceName, setupPeerConnection, teardownPeer, tokenInput]);
 
   const disconnect = useCallback(() => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'receiver:leave' }));
       wsRef.current.close();
     }
@@ -557,12 +411,11 @@ export function MobileReceiver({
     teardownPeer();
     setPhase('pair');
     setErrorMsg(null);
-    setStatusNote(null);
   }, [teardownPeer]);
 
   useEffect(() => {
     return () => {
-      if (wsRef.current) wsRef.current.close();
+      wsRef.current?.close();
       teardownPeer();
       if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
         void audioCtxRef.current.close();
@@ -578,7 +431,7 @@ export function MobileReceiver({
         await document.exitFullscreen();
       }
     } catch {
-      // Fallback safely ignored on iOS Safari
+      // ignore
     }
   };
 
@@ -587,39 +440,32 @@ export function MobileReceiver({
   );
 
   return (
-    <div
-      ref={containerRef}
-      className="min-h-screen bg-[#09090B] text-zinc-100 flex flex-col justify-between"
-    >
-      {/* Hidden audio anchor for reliable mobile WebRTC playback */}
+    <div ref={containerRef} className="min-h-screen bg-[#09090B] text-zinc-100 flex flex-col">
       <audio ref={audioElRef} autoPlay playsInline className="hidden" />
 
-      {/* Compact single-row mobile top bar */}
-      <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 flex items-center justify-between gap-4 border-b border-white/[0.08] bg-[#09090B]/85 backdrop-blur-md">
-        <div className="flex items-center gap-3 min-w-0">
+      <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 flex items-center justify-between border-b border-white/[0.08] bg-[#09090B]/85 backdrop-blur-md">
+        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => {
               disconnect();
               onExitToHost();
             }}
-            className="min-h-[40px] min-w-[40px] -ml-2 flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors shrink-0"
-            aria-label="Back to transmitter dashboard"
+            className="min-h-[40px] min-w-[40px] -ml-2 flex items-center justify-center rounded-lg text-zinc-400 hover:text-zinc-100"
+            aria-label="Back"
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
-          <span className="font-display font-semibold text-base tracking-tight text-zinc-50 whitespace-nowrap shrink-0">
-            SoundLink
-          </span>
+          <span className="font-display font-semibold text-base text-zinc-50">SoundLink</span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5">
           {caps.hasFullscreen && phase === 'connected' && (
             <button
               type="button"
               onClick={toggleFullscreen}
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-zinc-300 hover:bg-white/[0.06] transition-colors"
-              aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-zinc-300 hover:bg-white/[0.06]"
+              aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
             >
               {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
             </button>
@@ -628,7 +474,7 @@ export function MobileReceiver({
             <button
               type="button"
               onClick={disconnect}
-              className="min-h-[40px] px-3 py-1.5 rounded-lg border border-white/12 text-xs font-medium text-zinc-200 hover:bg-red-500/15 hover:border-red-500/40 hover:text-red-200 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              className="min-h-[38px] px-3 rounded-lg border border-white/12 text-xs font-medium text-zinc-200 hover:border-red-500/40 hover:text-red-200 inline-flex items-center gap-1.5"
             >
               <PhoneOff className="w-3.5 h-3.5" />
               Disconnect
@@ -637,21 +483,15 @@ export function MobileReceiver({
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-xl mx-auto px-4 sm:px-6 py-8 flex flex-col justify-center">
+      <main className="flex-1 w-full max-w-md mx-auto px-4 py-8 flex flex-col justify-center">
         {(phase === 'pair' || phase === 'declined' || phase === 'disconnected') && (
-          <div className="glass-panel rounded-2xl p-6 sm:p-8 space-y-6">
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-2 text-lime-400">
-                <Smartphone className="w-4 h-4" />
-                <span className="text-xs font-medium">Receiver Mode</span>
-              </div>
-              <h1 className="font-display text-2xl sm:text-3xl font-semibold text-zinc-50 tracking-tight">
-                {initialCode ? 'Approve Connection' : 'Pair with a Laptop'}
+          <div className="glass-panel rounded-2xl p-6 space-y-5">
+            <div className="space-y-1 text-center">
+              <h1 className="font-display text-2xl font-semibold text-zinc-50">
+                Connect to Laptop
               </h1>
-              <p className="text-sm text-zinc-400 leading-relaxed">
-                {initialCode
-                  ? 'Confirm your device name and request to receive live WebRTC audio from the laptop.'
-                  : 'Enter the 6-digit pairing code shown on your computer’s SoundLink dashboard.'}
+              <p className="text-sm text-zinc-400">
+                Enter the 6-digit code shown on your laptop.
               </p>
             </div>
 
@@ -660,39 +500,35 @@ export function MobileReceiver({
                 e.preventDefault();
                 void connectWithCode();
               }}
-              className="space-y-5"
+              className="space-y-4"
             >
-              <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-zinc-300">6-digit pairing code</span>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  maxLength={6}
-                  value={codeInput}
-                  onChange={(e) => {
-                    setCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6));
-                    if (tokenInput) setTokenInput('');
-                  }}
-                  placeholder="000000"
-                  className="w-full h-14 rounded-xl bg-black/50 border border-white/12 px-4 text-center font-mono tabular-nums text-3xl tracking-[0.28em] text-zinc-50 placeholder:text-zinc-700 focus:border-lime-400/70 focus:outline-none"
-                />
-              </label>
+              <input
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                value={codeInput}
+                onChange={(e) => {
+                  setCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6));
+                  if (tokenInput) setTokenInput('');
+                }}
+                placeholder="000000"
+                aria-label="6-digit pairing code"
+                className="w-full h-14 rounded-xl bg-black/50 border border-white/12 px-4 text-center font-mono tabular-nums text-3xl tracking-[0.26em] text-zinc-50 placeholder:text-zinc-700 focus:border-lime-400/70 focus:outline-none"
+              />
 
-              <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-zinc-300">Device name</span>
-                <input
-                  type="text"
-                  maxLength={36}
-                  value={deviceName}
-                  onChange={(e) => setDeviceName(e.target.value)}
-                  placeholder="Living Room Phone"
-                  className="w-full h-11 rounded-xl bg-black/40 border border-white/12 px-3.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-lime-400/70 focus:outline-none"
-                />
-              </label>
+              <input
+                type="text"
+                maxLength={36}
+                value={deviceName}
+                onChange={(e) => setDeviceName(e.target.value)}
+                placeholder="Phone name"
+                aria-label="Phone name"
+                className="w-full h-11 rounded-xl bg-black/40 border border-white/12 px-3.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-lime-400/70 focus:outline-none"
+              />
 
               {errorMsg && (
-                <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-200 leading-relaxed">
+                <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-200 text-center">
                   {errorMsg}
                 </div>
               )}
@@ -700,37 +536,48 @@ export function MobileReceiver({
               <button
                 type="submit"
                 disabled={codeInput.length !== 6}
-                className="w-full h-12 rounded-xl bg-lime-400 text-zinc-950 font-semibold text-sm hover:bg-lime-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                className="w-full h-12 rounded-xl bg-lime-400 text-zinc-950 font-semibold text-sm hover:bg-lime-300 disabled:opacity-40 transition-colors"
               >
-                {initialCode ? 'Request Audio Connection' : 'Connect Receiver'}
+                Connect
               </button>
             </form>
 
-            <p className="text-xs text-zinc-500 leading-relaxed text-center">
-              Audio is encrypted end-to-end with WebRTC DTLS-SRTP and never recorded.
-            </p>
+            <div className="flex items-center gap-3 text-xs text-zinc-600">
+              <div className="flex-1 h-px bg-white/[0.08]" />
+              <span>or</span>
+              <div className="flex-1 h-px bg-white/[0.08]" />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowScanner(true)}
+              className="w-full h-12 rounded-xl border border-white/15 bg-white/[0.04] hover:bg-white/[0.08] text-zinc-100 font-medium text-sm inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              <QrCode className="w-4 h-4 text-lime-400" />
+              Scan QR Code
+            </button>
           </div>
         )}
 
         {(phase === 'connecting' || phase === 'waiting-approval') && (
-          <div className="glass-panel rounded-2xl p-8 text-center space-y-5">
-            <div className="w-12 h-12 mx-auto rounded-full border border-lime-400/40 bg-lime-400/10 flex items-center justify-center">
+          <div className="glass-panel rounded-2xl p-8 text-center space-y-4">
+            <div className="w-11 h-11 mx-auto rounded-full bg-lime-400/10 flex items-center justify-center">
               <Radio className="w-5 h-5 text-lime-400 animate-pulse" />
             </div>
-            <div className="space-y-1.5">
-              <h1 className="font-display text-2xl font-semibold text-zinc-50">
-                {phase === 'connecting' ? 'Validating code…' : 'Waiting for laptop approval'}
+            <div className="space-y-1">
+              <h1 className="font-display text-xl font-semibold text-zinc-50">
+                {phase === 'connecting' ? 'Connecting…' : 'Waiting for approval'}
               </h1>
               <p className="text-sm text-zinc-400">
                 {phase === 'connecting'
-                  ? 'Connecting to SoundLink signaling server.'
-                  : `Click “Approve” next to “${deviceName}” on ${hostName || 'the laptop'} to start streaming.`}
+                  ? 'Checking your pairing code.'
+                  : `Tap “Allow” on ${hostName || 'your laptop'}.`}
               </p>
             </div>
             <button
               type="button"
               onClick={disconnect}
-              className="min-h-[42px] px-5 py-2 rounded-lg border border-white/12 text-sm font-medium text-zinc-300 hover:bg-white/[0.06]"
+              className="min-h-[40px] px-4 py-2 rounded-lg border border-white/12 text-xs font-medium text-zinc-300"
             >
               Cancel
             </button>
@@ -739,44 +586,25 @@ export function MobileReceiver({
 
         {phase === 'connected' && (
           <div className="space-y-6">
-            <div className="text-center space-y-1.5">
-              <div className="flex items-center justify-center gap-2 text-xs text-zinc-400">
-                <span className={telemetry.connectionState === 'connected' ? 'text-lime-400' : 'text-amber-300'}>
-                  {telemetry.connectionState === 'connected' ? 'Connected' : `Link: ${telemetry.connectionState}`}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>{hostName || 'Laptop'}</span>
-                {sourceLabel && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="truncate max-w-[160px]">{sourceLabel}</span>
-                  </>
-                )}
-              </div>
-              <h1 className="font-display text-3xl font-semibold text-zinc-50 tracking-tight">
-                {hasRemoteAudio && hostStreaming ? 'Receiving Live Audio' : hostStreaming ? 'Stream Starting…' : 'Ready for Audio'}
-              </h1>
-              <p className="text-xs text-zinc-500">
-                {statusNote ||
-                  (hasRemoteAudio && hostStreaming
-                    ? `${QUALITY_PRESETS[qualityMode].label} mode · Playing through ${deviceName}`
-                    : 'Press Start Streaming on the laptop to begin playback.')}
+            <div className="text-center space-y-1">
+              <p className="text-xs text-lime-400 font-medium">
+                Connected to {hostName || 'Laptop'}
               </p>
+              <h1 className="font-display text-3xl font-semibold text-zinc-50">
+                {hasRemoteAudio && hostStreaming ? 'Listening Live' : 'Ready to Play'}
+              </h1>
             </div>
 
-            {/* Real FFT visualizer */}
-            <div className="glass-panel rounded-2xl p-6 space-y-5">
+            <div className="glass-panel rounded-2xl p-5 space-y-4">
               <AudioVisualizer
                 analyser={analyserNode}
                 active={hasRemoteAudio && audioUnlocked && hostStreaming}
-                height={148}
-                barCount={40}
+                height={136}
+                barCount={36}
                 idleLabel={
                   !audioUnlocked
-                    ? 'Tap Enable audio below to unlock playback'
-                    : hostStreaming
-                      ? 'Waiting for audio track'
-                      : 'Waiting for laptop to start streaming'
+                    ? 'Tap Enable Sound below'
+                    : 'Waiting for laptop to start streaming'
                 }
               />
 
@@ -784,16 +612,15 @@ export function MobileReceiver({
                 <button
                   type="button"
                   onClick={unlockAudio}
-                  className="w-full h-12 rounded-xl bg-lime-400 text-zinc-950 font-semibold text-sm hover:bg-lime-300 transition-colors"
+                  className="w-full h-12 rounded-xl bg-lime-400 text-zinc-950 font-semibold text-sm hover:bg-lime-300"
                 >
-                  Tap to Enable Audio
+                  Enable Sound
                 </button>
               )}
             </div>
 
-            {/* Individual Volume & Sync Controls */}
-            <div className="glass-panel rounded-2xl p-6 space-y-5">
-              <div className="space-y-2">
+            <div className="glass-panel rounded-2xl p-5 space-y-5">
+              <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <button
                     type="button"
@@ -801,18 +628,16 @@ export function MobileReceiver({
                       void unlockAudio();
                       setLocalMuted((m) => !m);
                     }}
-                    className="min-h-[40px] flex items-center gap-2 text-sm font-medium text-zinc-100"
+                    className="inline-flex items-center gap-2 text-sm font-medium text-zinc-100"
                   >
                     {localMuted || masterMuted ? (
                       <VolumeX className="w-4 h-4 text-zinc-500" />
                     ) : (
                       <Volume2 className="w-4 h-4 text-lime-400" />
                     )}
-                    <span>{localMuted ? 'Muted' : 'Device Volume'}</span>
+                    Volume
                   </button>
-                  <span className="font-mono tabular-nums text-sm text-zinc-300">
-                    {effectivePct}%
-                  </span>
+                  <span className="font-mono tabular-nums text-xs text-zinc-300">{effectivePct}%</span>
                 </div>
                 <input
                   type="range"
@@ -824,17 +649,14 @@ export function MobileReceiver({
                     void unlockAudio();
                     setLocalVolume(Number(e.target.value));
                   }}
-                  aria-label="Individual device volume"
+                  aria-label="Volume"
                   className="soundlink-slider"
                 />
-                {masterMuted && (
-                  <p className="text-xs text-amber-300">Laptop master output is currently muted.</p>
-                )}
               </div>
 
-              <div className="space-y-2 border-t border-white/[0.08] pt-4">
+              <div className="space-y-1.5 border-t border-white/[0.06] pt-4">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="text-zinc-300">Sync delay trim (align with other devices)</span>
+                  <span className="text-zinc-400">Timing adjustment</span>
                   <span className="font-mono tabular-nums text-zinc-400">{syncOffsetMs} ms</span>
                 </div>
                 <input
@@ -844,46 +666,26 @@ export function MobileReceiver({
                   step={5}
                   value={syncOffsetMs}
                   onChange={(e) => setSyncOffsetMs(Number(e.target.value))}
-                  aria-label="Sync delay offset in milliseconds"
+                  aria-label="Timing adjustment"
                   className="soundlink-slider"
                 />
-              </div>
-            </div>
-
-            {/* Real Telemetry Readout (no fabricated metrics) */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 border-t border-white/[0.08] pt-5 text-center">
-              <div>
-                <p className="text-xs text-zinc-500">Latency (RTT)</p>
-                <p className="font-mono tabular-nums text-base text-zinc-100 mt-0.5">
-                  {telemetry.rttMs !== null ? `${telemetry.rttMs} ms` : '—'}
-                </p>
-              </div>
-              <div>
-                <p className="text-xs text-zinc-500">Bitrate</p>
-                <p className="font-mono tabular-nums text-base text-zinc-100 mt-0.5">
-                  {telemetry.bitrateKbps !== null ? `${telemetry.bitrateKbps} kbps` : '—'}
-                </p>
-              </div>
-              <div>
-                <p className="text-xs text-zinc-500">Jitter</p>
-                <p className="font-mono tabular-nums text-base text-zinc-100 mt-0.5">
-                  {telemetry.jitterMs !== null ? `${telemetry.jitterMs} ms` : '—'}
-                </p>
-              </div>
-              <div>
-                <p className="text-xs text-zinc-500">Codec</p>
-                <p className="font-mono tabular-nums text-base text-zinc-100 mt-0.5">
-                  {telemetry.codec ? telemetry.codec.replace('audio/', '').toUpperCase() : '—'}
-                </p>
               </div>
             </div>
           </div>
         )}
       </main>
 
-      <footer className="px-4 py-4 pb-safe text-center text-xs text-zinc-600">
-        {caps.osName} · {caps.browserName} · {telemetry.candidateType ? `Path: ${telemetry.candidateType}` : 'WebRTC P2P'}
-      </footer>
+      {showScanner && (
+        <QrScannerModal
+          onDecoded={({ code, token }) => {
+            setShowScanner(false);
+            setCodeInput(code);
+            setTokenInput(token || '');
+            void connectWithCode(code, token || '');
+          }}
+          onClose={() => setShowScanner(false)}
+        />
+      )}
     </div>
   );
 }

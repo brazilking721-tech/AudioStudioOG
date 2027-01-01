@@ -27,8 +27,10 @@ export default function App() {
   const openReceiverPreview = (code: string, token: string) => {
     const url = new URL(window.location.href);
     url.searchParams.set('role', 'receiver');
-    url.searchParams.set('pair', code);
+    if (code) url.searchParams.set('pair', code);
+    else url.searchParams.delete('pair');
     if (token) url.searchParams.set('t', token);
+    else url.searchParams.delete('t');
     window.history.replaceState({}, '', url.toString());
     setRoute({ mode: 'receiver', pairCode: code, pairToken: token });
   };
